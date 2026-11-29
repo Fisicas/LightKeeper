@@ -17,8 +17,9 @@ import sys
 import time
 from pathlib import Path
 
-from .procs import (EXIT_DONE, EXIT_INTERRUPTED, EXIT_NO_DEVICE, EXIT_REFUSED, IS_WIN, WATCHDOG_RESTART_PHASES,
-                    app_home, entry_args, pid_alive, read_json, remove_legacy_logon_entries, session_path,
+from .procs import (EXIT_DONE, EXIT_INTERRUPTED, EXIT_NO_DEVICE, EXIT_REFUSED, IS_WIN,
+                    app_home, current_series_day, entry_args, pid_alive, read_json, recovery_deadline,
+                    remove_legacy_logon_entries, restart_phase_ok, session_path,
                     supervisor_lock, watchdog_candidates, watchdog_clear, watchdog_off, write_json_atomic)
 
 BACKOFF_S = [5, 10, 20, 40, 60]
@@ -54,7 +55,8 @@ def main(argv=None) -> int:
         argv[argv.index("--resume") + 1] = str(run_dir)
     if run_dir is not None:
         remove_legacy_logon_entries(run_dir)
-        st = read_json(run_dir / "run_state.json")
+        run_dir, st = current_series_day(run_dir)
+        argv[argv.index("--resume") + 1] = str(run_dir)
         if not st or st.get("status") == "closed":
             say("run closed or unknown; nothing to do"); return EXIT_REFUSED
         serial = serial or st.get("serial", "")
@@ -79,10 +81,10 @@ def main(argv=None) -> int:
                 say("automatic resume is no longer scheduled"); return EXIT_REFUSED
             if source == "windows_restart":
                 try:
-                    stop = dt.datetime.fromisoformat(st["planned_stop_local"])
+                    stop = recovery_deadline(st)
                 except (KeyError, TypeError, ValueError):
                     say("the scheduled stop time is missing or invalid"); return EXIT_REFUSED
-                if st.get("phase") not in WATCHDOG_RESTART_PHASES or dt.datetime.now(stop.tzinfo) >= stop:
+                if not restart_phase_ok(st) or dt.datetime.now(stop.tzinfo) >= stop:
                     say("run is no longer awaiting acquisition after a Windows restart"); return EXIT_REFUSED
     env = dict(os.environ, LIGHTKEEPER_SUPERVISOR_PID=str(os.getpid()))
     child_args = [a for a in argv]
@@ -97,15 +99,17 @@ def main(argv=None) -> int:
         p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)
         rc = p.wait()
         say("recorder exit code", rc)
-        if run_dir is None:                                  # new run: learn its folder from the recorder session file
-            sess = read_json(session_path(serial)) or {}
-            if sess.get("run_dir"):
-                run_dir = Path(sess["run_dir"])
+        sess = read_json(session_path(serial)) or {}
+        # Windows venv launchers can forward execution to a different Python PID.
+        owns_session = sess.get("pid") == p.pid or str(sess.get("supervisor_pid")) == str(os.getpid())
+        if owns_session and sess.get("run_dir"):
+            run_dir = Path(sess["run_dir"])
         if rc in FINAL:
             break
         if run_dir is None:
             say("recorder died before creating the run; nothing to resume"); break
-        st = read_json(run_dir / "run_state.json") or {}
+        run_dir, st = current_series_day(run_dir)
+        st = st or {}
         if st.get("status") != "open":
             say("run status", st.get("status"), "- not restarting"); break
         now = time.time(); crashes = [t for t in crashes if now - t < CRASH_WINDOW_S] + [now]

@@ -14,7 +14,7 @@ ICON_SVG = f"""<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>
 <rect x='18' y='56' width='28' height='3' rx='1' fill='{TEAL}'/></svg>"""
 
 # tray badge colour per engine state (None = no badge)
-BADGE = {"RECORDING": RED, "BURST": ORANGE, "STANDBY": BLUE, "DARK": PURPLE, "AWAIT_UNCOVER": AMBER, "POST_RUN": AMBER,
+BADGE = {"RECORDING": RED, "BURST": ORANGE, "STANDBY": BLUE, "DARK": PURPLE, "AWAIT_COVER": AMBER, "AWAIT_UNCOVER": AMBER, "POST_RUN": AMBER,
          "WAITING_DEVICE": GREY, "PREVIEW": None, "IDLE": None, "DISCONNECTED": GREY}
 
 

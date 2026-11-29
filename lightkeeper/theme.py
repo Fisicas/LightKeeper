@@ -33,10 +33,12 @@ BASE_PT = 9.5
 
 STATE = {   # state -> (indicator colour, label)
     "DISCONNECTED": (TEXT3, "No spectrometer"), "IDLE": (TEXT2, "Connected"), "PREVIEW": (GREEN, "Live view, not recording"),
-    "LAMP": (VIOLET, "Calibration acquisition"), "DARK": (VIOLET, "Dark set, keep the input covered"),
+    "LAMP": (VIOLET, "Calibration acquisition"), "DARK": (VIOLET, "Acquiring background spectra"),
+    "AWAIT_COVER": (LAMP, "Paused for a covered dark"),
     "AWAIT_UNCOVER": (LAMP, "Uncover the input, then Continue"), "STANDBY": (BLUE, "Armed"),
     "RECORDING": (RED, "Recording"), "BURST": (ORANGE, "Recording a fast burst"),
     "POST_RUN": (LAMP, "Run finished, post-run darks needed"), "WAITING_DEVICE": (TEXT3, "Waiting for the spectrometer"),
+    "ROLLOVER": (BLUE, "Arming the next day"),
 }
 
 STYLESHEET = f"""

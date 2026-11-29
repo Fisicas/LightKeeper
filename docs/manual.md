@@ -95,12 +95,19 @@ setup panel can never change a value.
      No scheduled bursts are needed. At 10 ms this is about 21 GB for a 12.6 h day.
    - **Temperature:** logged with every slot (`blocks/temperature_c`) when the spectrometer has a sensor the SDK can
      read (a cooled detector's thermistor). The Maya2000 Pro has none.
-7. At the stop time, or when you press Stop: cover the input. The **post-run dark set** covers the whole ladder again.
-   Then the files are closed.
+7. At the daily stop, LightKeeper offers a covered dark over the same integration-time ladder. Choose **Take covered dark…**, wait for the paused prompt, cover the port and confirm. **Later** leaves the recorder waiting with the input open. **Skip this background** closes the day and advances a series.
 
-**Why the dark sets are run-level:** darks are never taken during a run, because the input cannot be covered in the field.
-The pre- and post-run sets cover every integration time the run may use. Dark drift during the day is interpolated in
-analysis between the two sets, using the UV floor (205–290 nm) as a tracer.
+### Autonomous days and nighttime backgrounds
+
+Set **Schedule → Number of days** to the number of consecutive local acquisition dates, including the first. For example, a three-day `canopy` run produces dated `canopy_day_01`, `canopy_day_02` and `canopy_day_03` folders. Hourly spectra files within each folder also carry its day number. If your label already ends in a day number, the series continues from that number. A fixed schedule repeats at the local clock time. The recorder recalculates solar events for each date. **Now** uses the first day's start clock time for subsequent dates. A selected covered pre-run set is taken on the first day. Later days arm automatically. **Stop run** cancels the remaining days.
+
+With **After** and **Try a midnight background** selected, a deferred post-run dark starts low-light checks between 00:00 and 01:00 in the schedule's time zone. The recorder retries roughly every five minutes while sufficient time remains before the next acquisition. A completed manual run dark satisfies the fallback. A sky-facing USB650 also offers **Allow an earlier sky background**, which allows checks after the daily stop. Both modes require a low measured signal. If no attempt qualifies, the recorder logs the missing background and proceeds to the next scheduled day. On the final day the covered-dark prompt remains available.
+
+The screen uses detector counts across 400–1050 nm where the device has channels. It checks three fresh scans at the longest planned dark integration and checks frames during the candidate set. The limit is 1% of the detector's native full scale at the 99.5th percentile after a three-channel running minimum. A same-run covered reference at matching integration is used when available. Otherwise, the recorder uses a short-exposure pedestal estimate when the exposure range permits, or a raw-count check. This filter applies only to the acceptance decision. Stored spectra retain the original channel order and returned counts.
+
+An accepted set is labeled `night` and retains the screening measurements, acquisition times and open-port provenance. The tray and window report the capture. Apartment light reflected from trees can contribute to the Maya2000 Pro spectrum, and the sky itself can contribute to a USB650 spectrum. A covered dark measures the detector under a different optical condition.
+
+To take a manual set while recording, request a pause and wait for the cover prompt. LightKeeper suspends science acquisition while the port is covered. Uncover the port and confirm to resume. To add a covered dark after closure, use **More → Add covered dark to a finished run…** and choose the intended day's folder. Use the same spectrometer and correction settings. LightKeeper checks the stored wavelength axis and saves timestamped frames in a separate `spectra_late_*.h5` file at the original dark integration times. Reopening the run includes this reference. The original spectra, summary and figures retain their acquisition-time contents.
 
 ## Files (`<Save to>\<date>_<label>_vNN\`, a new folder every time)
 - **`run_metadata.json`:**
@@ -279,8 +286,7 @@ solar elevation at the event instants (about 3 s of time).
 1. Cover the input and record the pre-run darks now.
 2. Uncover the input and press Continue.
 3. LightKeeper waits in STANDBY (live view, nothing stored, system sleep blocked) and starts recording at the dawn time.
-4. At the stop time it waits in RUN DONE · POST-RUN DARKS until you cover the input and record the post-run set. All
-   data are already flushed by then.
+4. At the stop time it flushes the science data and prompts for a covered set. The post-run and midnight options control the overnight wait and the next scheduled day.
 
 ## Background recorder, tray icon and resume
 

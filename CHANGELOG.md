@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0.dev1
+
+- Repeat a daily clock or solar schedule across a selected number of local dates, with numbered run folders and HDF5 filenames.
+- Pause recording for a covered reference or add a covered reference to a completed day. Keep each original spectrum and the acquisition conditions of every reference.
+- Screen open-port night backgrounds near midnight and notify the operator when one is accepted. A sky-facing USB650 can also check earlier after the daily stop.
+- Keep the setup toggle label synchronized with panel visibility.
+
 ## 0.4.4 (2026-11-25)
 
 - Remember run folders by Windows volume identity and volume-relative path. Resolve a changed drive letter before opening or writing a run.

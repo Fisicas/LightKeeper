@@ -14,8 +14,8 @@ Commands (tuples): connect(id, edc, nlc) | connect_serial(serial, edc, nlc, hint
 Run journal (0.2.0): run_state.json in the run folder is rewritten atomically at every state change and every data flush;
 'resume' rebuilds a run from it (and run_metadata.json + the HDF5 files) after the recorder was stopped or crashed.
 Each resumed stretch of recording is a new 'segment' (column in the blocks table); gaps are logged in events.csv.
-Darks cannot be taken during a run (the input cannot be covered), so a run brackets itself with dark sets over the
-WHOLE integration-time ladder it may use: before the start (pre) and after the stop (post).
+Covered run darks use the whole integration ladder. An attended pause requires explicit cover and uncover confirmations.
+Uncovered low-light references are marked provisional and never used to identify hot pixels.
 Two kinds of burst (0.3.13): at the slot's own integration time the slots simply go on and every frame is saved too (an inline
 raw window: no gap in 'blocks', no exposure command, no discarded frames); at another time, slots pause as before (_burst).
 """
@@ -32,17 +32,20 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import h5py
 import numpy as np
 
 from . import VERSION
-from . import clock, hotpix, runview
+from . import background, clock, hotpix, runview
 from .devices import levels, open_by_serial, open_device
 from .locations import resolve_path
-from .procs import WATCHDOG_RESTART_PHASES, read_json, write_json_atomic
+from .procs import read_json, recovery_deadline, restart_phase_ok, write_json_atomic
 from .schedule import SETUP_FIELDS, RunPlan, burst_times, burst_us, dark_ladder_us, dark_scan_count, ladder_us, sun_events
+from .schedule import DAY_SUFFIX, dark_session_seconds, first_day_label, following_day, night_background_window
 from .storage import LOCAL_TZ, Events, Writer, iso_local, local_dt, mono_ns, now_local, unique_dir, wall_ns
 
 # 16-bit defaults (Maya2000 Pro). 0.4.0: each device brings its own (devices.levels), scaled to its range; Engine.lv holds them.
@@ -62,6 +65,10 @@ GIL_SWITCH_S = 0.001              # how long the file thread can keep the frame 
 RAW_SUBMIT_FRAMES = 400           # hand frames to the file thread this often: one chunk at a time cost no frames in tests, 200 did
 WRITE_BACKLOG_BYTES = 512 * 2 ** 20   # acquisition pauses, logged, if the disk falls this far behind; rows are never dropped
 MAX_HOT_PIXEL_SCANS = 200         # scans kept in memory for the hot-pixel search of a long dark set
+
+
+JOURNAL_FIELDS = ("stop_req", "dark_pause_from", "dark_resume_int_us", "dark_target", "post_wait_ns", "post_uncover", "series_cancelled",
+                  "recovery_until_local", "next_day_dir", "next_day_plan", "night_window_reported")
 
 
 def _backoff_meta(plan, lv=None):
@@ -106,6 +113,8 @@ def time_sync_status() -> str:
 class Engine(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True, name="LightKeeperEngine")
+        self._report_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="LightKeeperReports")
+        self._report_jobs = {}
         self.cmd: queue.Queue = queue.Queue()
         self.evt: queue.Queue = queue.Queue()
         self._clock_q: queue.Queue = queue.Queue()
@@ -154,13 +163,21 @@ class Engine(threading.Thread):
                     time.sleep(0.03); continue
                 if self.state in ("RECORDING", "BURST"):
                     self._record_slot()
+                elif self.state == "ROLLOVER":
+                    if time.monotonic() >= self.ctx.get("retry_rollover_at", 0):
+                        self.ctx["retry_rollover_at"] = time.monotonic() + 60
+                        self._advance_day()
+                    else:
+                        time.sleep(0.1)
                 elif self.state in ("PREVIEW", "STANDBY", "POST_RUN", "AWAIT_UNCOVER"):
                     y = self._scan()
                     self.emit_scan(y)
                     if self.auto and self.state != "AWAIT_UNCOVER":
                         m = float(despiked(y[self._win()]).max())
                         self._auto_exposure(m, float(np.percentile(despiked(y[self._win()]), 99.5)), per_scan=True)
-                    if self.state == "STANDBY" and now_local() >= self.ctx["t_start"]:
+                    if self.state == "POST_RUN":
+                        self._tick_post_run()
+                    elif self.state == "STANDBY" and now_local() >= self.ctx["t_start"]:
                         self._begin_recording()
                 else:
                     time.sleep(0.03)
@@ -382,6 +399,30 @@ class Engine(threading.Thread):
                               f"{len(hot)} hot, {len(cold)} cold pixels; hot at " + ", ".join(f"{wl[i]:.1f}" for i in hot[:40]) + " nm")
         self.emit("hot_pixels", hot=hot, cold=cold, int_us=got_hot, source=f"dark set at {now_local():%H:%M}")
 
+    def _acquire_late_dark(self, folder):
+        from .late_dark import acquire
+
+        self.set_state("DARK", f"Covered dark for {Path(folder).name}")
+
+        def report(us, done, total):
+            self.emit("progress", what=f"Covered dark {us / 1000:g} ms", frac=done / total)
+
+        # On a USB fault abort this append. Reopening would invalidate the validated device handle.
+        path = acquire(folder, self.dev, self.dev.scan, DISCARD, report)
+        self.log("late_covered_dark", f"Saved {path}")
+        self.emit("late_dark_saved", dir=str(path.parent), file=str(path))
+        return path
+
+    def _c_late_dark(self, folder):
+        if self.dev is None or self.ctx is not None or self.state not in ("IDLE", "PREVIEW"):
+            self.emit("error", text="Connect the run's spectrometer before collecting a covered dark.")
+            return
+        prev = self.state
+        try:
+            self._acquire_late_dark(folder)
+        finally:
+            self.set_state(prev, "Finished covered-dark acquisition. Uncover the input.")
+
     def _c_lamp(self, kind, int_ms, n, lamp_name=""):
         """kind 'dark' or 'lamp': average n scans at int_ms; emits mean, sd and per-pixel raw max."""
         if self.dev is None or self.state not in ("IDLE", "PREVIEW"):
@@ -408,21 +449,40 @@ class Engine(threading.Thread):
                   t_ns=wall_ns())
         self.set_state(prev)
 
-    def _c_start(self, plan_dict):
+    @staticmethod
+    def _daily_dir(out, start, label):
+        safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in label).strip("_") or "run"
+        return unique_dir(out / f"{start:%Y-%m-%d}_{safe}")
+
+    def _c_start(self, plan_dict, *, previous_day=None, reserved_dir=None):
         if self.dev is None or self.state not in ("IDLE", "PREVIEW"):
             self.emit("error", text="connect a spectrometer (and stop any other activity) before starting a run"); return
         plan = RunPlan.from_dict(plan_dict)
         self.darks = {}                      # live-view darks never stand in for the run's own
         t_start, t_stop = plan.start_dt(), plan.stop_dt()
-        if t_stop <= max(t_start, now_local()):
+        if not 1 <= plan.day_index <= plan.run_days <= 366:
+            self.emit("error", text="Number of acquisition days must be between 1 and 366"); return
+        if plan.run_days > 1 and previous_day is None:
+            plan.series_id = uuid.uuid4().hex
+            plan.series_pre_darks = plan.pre_darks
+            plan.label = first_day_label(plan.label)
+            if plan.start_now:
+                plan.start_local = t_start.isoformat()
+            # Check every day's clock or solar window before opening the first file.
+            last, first, stop = plan, t_start, t_stop
+            while (candidate := following_day(last, first, stop)) is not None:
+                last = candidate
+                first, stop = last.start_dt(), last.stop_dt()
+            plan.series_until_local = (night_background_window(stop)[1] if plan.post_darks and plan.auto_background else stop).isoformat()
+        if t_stop.timestamp() <= max(t_start.timestamp(), now_local().timestamp()):
             self.emit("error", text="stop time must be after the start time and in the future"); return
         out = resolve_path(plan.out_dir_location if plan.out_dir_location is not None else plan.out_dir)
         if out is None:
             self.emit("error", text="The selected run folder is unavailable. Reconnect its drive or choose a folder."); return
         plan.out_dir = str(out)
         out.mkdir(parents=True, exist_ok=True)
-        safe_label = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in plan.label).strip("_") or "run"
-        run_dir = unique_dir(out / f"{t_start:%Y-%m-%d}_{safe_label}"); run_dir.mkdir(parents=True)
+        run_dir = reserved_dir or self._daily_dir(out, t_start, plan.label)
+        run_dir.mkdir(parents=True, exist_ok=False)
         self.dev.set_corrections(plan.edc, plan.nlc)
         info = self.dev.info()
         lad = ladder_us(plan, self.dev.min_us, self.dev.max_us)
@@ -436,7 +496,7 @@ class Engine(threading.Thread):
                                     inline_when="the burst time equals the slot time: slots go on, and each of those slots "
                                                 "summarizes frames that are also stored in 'burst'; do not count them twice"),
                     temperature_source=temp_src or "none (no readable sensor on this device)",
-                    planned_start_local=t_start.isoformat(), planned_stop_local=t_stop.isoformat(),
+                    previous_day=previous_day, planned_start_local=t_start.isoformat(), planned_stop_local=t_stop.isoformat(),
                     sun_events_local={k: (v.isoformat() if v else None) for k, v in sun_events(
                         t_start.date(), plan.site_lat, plan.site_lon).items()},
                     time_note=f"all stored times are UTC ns; folder/file names use local time ({LOCAL_TZ})",
@@ -459,6 +519,8 @@ class Engine(threading.Thread):
                      notes=plan.notes, geometry=plan.geometry, edc=str(info.get("electric_dark_correction")),
                      nlc=str(info.get("nonlinearity_correction")), format_version=FORMAT_VERSION,
                      **{k: getattr(plan, k) for k in SETUP_FIELDS})
+        if plan.series_id:
+            attrs.update(series_id=plan.series_id, day_index=plan.day_index, day_number=DAY_SUFFIX.search(plan.label).group(2))
         self.ctx = dict(plan=plan, dir=run_dir, meta=meta, events=Events(run_dir / "events.csv"),
                         writer=Writer(run_dir, self.dev.wavelengths, attrs, plan.rotate_min, plan.flush_s, block_rows=round(plan.flush_s / plan.slot_s)),
                         t_start=t_start, t_stop=t_stop, ladder=lad, dark_ladder=dl, used_us=set(), n_slots=0, n_sat=0, burst_id=0,
@@ -467,24 +529,116 @@ class Engine(threading.Thread):
         self.ctx["events"].defer = self.ctx["writer"].defer
         self.auto = plan.auto_exposure
         self.backoff = _backoff_meta(plan, self.lv) is not None; self.low_count = 0
-        self.emit("run", dir=str(run_dir), plan=plan.to_dict(), ladder_us=lad, t_start=t_start.isoformat(), t_stop=t_stop.isoformat())
+        self.ctx["next_plan"] = following_day(plan, t_start, t_stop)
+        self.ctx["recovery_until_local"] = plan.series_until_local or (
+            night_background_window(t_stop)[1].isoformat() if plan.auto_background and plan.post_darks else None)
+        self._save_state(status="open")
+        self.emit("run", dir=str(run_dir), plan=plan.to_dict(), ladder_us=lad, t_start=t_start.isoformat(), t_stop=t_stop.isoformat(),
+                  previous_day=previous_day, recovery_until_local=self.ctx["recovery_until_local"])
         self.log("run_created", f"{run_dir}")
         if str(meta.get("setup_photo_copy", "")).startswith("failed"):
             self.log("setup_photo_failed", meta["setup_photo_copy"])
         self._clock_check("start", sync=True)
-        self._save_state(status="open")
         prevent_sleep(True)
         if not plan.auto_exposure:
             self._set_int(int(plan.int_ms * 1000), "fixed")
         if plan.pre_darks:
-            self._dark_set("pre")
+            try:
+                self._dark_set("pre")
+            except Exception as exc:
+                self.ctx["dark_pause_from"] = "STANDBY"
+                self.set_state("AWAIT_UNCOVER", "Pre-run dark failed. Uncover to continue; Take covered dark can retry.")
+                self.emit("error", text=f"Pre-run dark incomplete: {exc}")
+                return
             self.set_state("AWAIT_UNCOVER", "pre-run darks done: uncover the input, then Continue")
         else:
-            self._c_continue()
+            self._arm_run()
+
+    def _c_pause_dark(self, folder=None):
+        c = self.ctx
+        if not c or self.state not in ("RECORDING", "BURST", "STANDBY", "POST_RUN"):
+            return
+        if self.state == "BURST" and not c.get("raw"):
+            # The separate-exposure burst drains commands inside its frame loop. Restore
+            # its integration before telling the operator that covering the port is safe.
+            c["pending_dark_pause"] = folder
+            return
+        self._close_raw()
+        c.pop("carry", None)
+        c["dark_pause_from"] = self.state
+        c["dark_resume_int_us"] = self.dev.int_us
+        if folder:
+            c["dark_target"] = str(folder)
+        c["uncovered"] = False
+        self.set_state("AWAIT_COVER", f"Cover the input to record a dark for {Path(folder or c['dir']).name}.")
+        c["writer"].maybe_flush(force=True)
+        self.log("dark_pause", f"acquisition paused for a covered dark of {folder or c['dir']}")
+
+    def _c_collect_dark(self):
+        c = self.ctx
+        if not c or self.state != "AWAIT_COVER":
+            return
+        target = c.pop("dark_target", None)
+        if target:
+            try:
+                self._acquire_late_dark(target)
+            finally:
+                self.set_state("AWAIT_UNCOVER", "Uncover the input, then continue.")
+            return
+        if c.get("dark_pause_from") == "POST_RUN":
+            c.pop("dark_pause_from")
+            self.set_state("POST_RUN")
+            self._c_post_dark()
+            return
+        try:
+            self._dark_set("manual")
+        finally:
+            self.set_state("AWAIT_UNCOVER", "Uncover the input, then continue.")
+
+    def _c_cancel_dark(self):
+        if self.ctx and self.state == "AWAIT_COVER":
+            self.ctx.pop("dark_target", None)
+            self._resume_after_dark()
+
+    def _resume_after_dark(self):
+        c = self.ctx
+        previous = c["dark_pause_from"]
+        # A crash or failed restore can leave the device at an auxiliary long-dark integration.
+        # Discard the first returned frames after uncovering, also when re-arming before dawn.
+        resume_us = c.get("dark_resume_int_us", self.dev.int_us)
+        if self._set_int(resume_us, "restore exposure after uncover", log=False) != resume_us:
+            raise RuntimeError(f"Could not restore the pre-pause integration of {resume_us} µs")
+        c.pop("dark_resume_int_us", None)
+        c.pop("dark_pause_from")
+        c["uncovered"] = True
+        self.log("dark_pause_end", "operator confirmed that the input is open")
+        now = now_local()
+        if previous == "POST_RUN":
+            self.set_state("POST_RUN", "post-run background pending")
+            self.emit("need_post_dark")
+        elif now >= c["t_stop"] or c["stop_req"]:
+            self._end_recording()
+        elif now < c["t_start"]:
+            self.set_state("STANDBY", f"waiting for {c['t_start']:%H:%M:%S}")
+        else:
+            c["bursts"] = [b for b in c["bursts"] if b > now]
+            if previous == "RECORDING":
+                c["segment"] += 1
+            self._begin_recording()
 
     def _c_continue(self):
-        if self.ctx is None:
+        if self.ctx is None or self.state != "AWAIT_UNCOVER":
             return
+        if self.ctx.get("dark_pause_from"):
+            self._resume_after_dark()
+            return
+        if self.ctx.pop("post_uncover", False):
+            self.ctx["uncovered"] = True
+            self._finalize("covered post-run darks recorded")
+            return
+        self._arm_run()
+
+    def _arm_run(self):
         p = self.ctx["plan"]
         self.ctx["uncovered"] = True
         if self.ctx["segment"] > 0 and now_local() >= self.ctx["t_start"]:   # resumed run that was waiting for 'uncover'
@@ -496,9 +650,25 @@ class Engine(threading.Thread):
     def _c_stop(self):
         if self.ctx is None:
             return
-        if self.state in ("RECORDING", "BURST"):
-            self.ctx["stop_req"] = True
-        elif self.state in ("STANDBY", "AWAIT_UNCOVER"):
+        self.ctx["series_cancelled"] = True
+        self.ctx["stop_req"] = True
+        self.ctx["next_plan"] = None
+        plan = self.ctx["plan"]
+        self.ctx["recovery_until_local"] = (night_background_window(now_local())[1].isoformat()
+                                             if plan.auto_background and plan.post_darks else None)
+        self._save_state()
+        if self.state in ("POST_RUN", "ROLLOVER"):
+            self.ctx.pop("next_day_dir", None)
+            self.ctx.pop("next_day_plan", None)
+            self._finalize("remaining acquisition days stopped by user"); return
+        if self.state in ("AWAIT_COVER", "AWAIT_UNCOVER"):
+            self.ctx.pop("dark_pause_from", None)
+            self.ctx.pop("dark_target", None)
+            self.ctx["post_uncover"] = False
+            self.ctx["uncovered"] = False
+            self._end_recording()
+            return
+        if self.state == "STANDBY":
             self.log("cancelled", "stopped before recording began")
             self._end_recording()
 
@@ -507,8 +677,18 @@ class Engine(threading.Thread):
             return
         if self.ctx.get("post_wait_ns"):
             self.ctx["meta"]["post_darks_delay_min"] = round((wall_ns() - self.ctx["post_wait_ns"]) / 6e10, 1)
-        self._dark_set("post")
-        self._finalize("post-run darks recorded")
+        self.ctx["post_uncover"] = bool(self.ctx.get("next_plan"))
+        try:
+            self._dark_set("post")
+        except Exception:
+            self.ctx.pop("post_uncover", None)
+            self.ctx["dark_pause_from"] = "POST_RUN"
+            self.set_state("AWAIT_UNCOVER", "Covered dark acquisition failed. Uncover the input before continuing.")
+            raise
+        if self.ctx["post_uncover"]:
+            self.set_state("AWAIT_UNCOVER", "Post-run darks recorded. Uncover the input before arming the next day.")
+        else:
+            self._finalize("post-run darks recorded")
 
     def _c_finish(self):
         if self.ctx is not None and self.state == "POST_RUN":
@@ -518,6 +698,9 @@ class Engine(threading.Thread):
     def _c_quit(self, mode="finalize"):
         """mode 'finalize' (0.1 behaviour: close the run) or 'interrupt' (leave it open and resumable)."""
         if self.ctx is not None:
+            if mode != "interrupt":
+                self.ctx["series_cancelled"] = True
+                self.ctx["next_plan"] = None
             if mode == "interrupt":
                 self._c_interrupt("recorder shutting down")
             else:
@@ -535,12 +718,14 @@ class Engine(threading.Thread):
         if c is None:
             return
         self._close_raw()
-        c["writer"].maybe_flush(force=True)
+        if not c["writer"].closed:
+            c["writer"].maybe_flush(force=True)
         self.log("interrupted", why)
         c["meta"].setdefault("interruptions", []).append(dict(local=iso_local(wall_ns()), phase=self.state, why=why))
         (c["dir"] / "run_metadata.json").write_text(json.dumps(c["meta"], indent=1, default=str))
         self._save_state(status="interrupted")
         self._close_writer()
+        self._wait_for_reports()
         self.emit("run_interrupted", dir=str(c["dir"]))
         self.ctx = None
         prevent_sleep(False)
@@ -561,6 +746,10 @@ class Engine(threading.Thread):
                   n_sat=c["n_sat"], burst_id=c["burst_id"], dark_session=c["dark_session"], dark_sets=c["dark_sets"],
                   pre_done=c["pre_done"], uncovered=c["uncovered"], int_us=int(self.dev.int_us) if self.dev else None,
                   used_us=sorted(c["used_us"]), rows=rows, files=files, updated_local=iso_local(wall_ns()))
+        plan = c["plan"]
+        st.update(series_id=plan.series_id, day_index=plan.day_index, run_days=plan.run_days,
+                  previous_day=c["meta"].get("previous_day"), auto_background=plan.auto_background and plan.post_darks)
+        st.update({key: c[key] for key in JOURNAL_FIELDS if c.get(key) is not None})
         path = c["dir"] / "run_state.json"
         if status is None and self.state in ("RECORDING", "BURST"):   # the file thread, in order with the data it describes
             c["writer"].defer(lambda: write_json_atomic(path, st), retry=False)
@@ -582,6 +771,8 @@ class Engine(threading.Thread):
             path.write_text(text)
 
     def _close_writer(self):
+        if self.ctx["writer"].closed:
+            return
         try:
             self.ctx["writer"].close()
         except Exception as e:      # the rows stay queued on the file thread, which keeps trying
@@ -589,7 +780,7 @@ class Engine(threading.Thread):
 
     def _load_darks(self, run_dir: Path, sets: list) -> dict:
         """Mean dark per integration time from the most recent COMPLETE dark session in the run's HDF5 files."""
-        done = [d for d in sets if d.get("complete")]
+        done = [d for d in sets if d.get("complete") and d.get("label") != "night"]
         if not done:
             return {}
         sid = done[-1]["session"]; acc: dict[int, list] = {}
@@ -606,6 +797,25 @@ class Engine(threading.Thread):
             except Exception as e:
                 self.emit("error", text=f"reading darks from {f.name}: {e!r}")
         return {u: np.mean(v, 0) for u, v in acc.items()}
+
+    @staticmethod
+    def _close_predecessor(folder, child):
+        """Repair a handoff if the recorder died after advertising the child but before closing its parent."""
+        name = child.get("previous_day")
+        if not child.get("series_id") or not name or Path(name).name != name or name in (".", "..", folder.name):
+            return
+        path = folder.parent / name / "run_state.json"
+        old = read_json(path) or {}
+        if (old.get("next_day_dir") != folder.name or old.get("series_id") != child["series_id"]
+                or old.get("serial") != child.get("serial") or old.get("run_days") != child.get("run_days")
+                or (old.get("next_day_plan") or {}).get("day_index") != child.get("day_index")
+                or not 1 <= old.get("day_index", 0) < child.get("day_index", 0) <= old.get("run_days", 0)):
+            return
+        if old.get("status") == "open" and old.get("phase") == "ROLLOVER":
+            old.update(status="closed", updated_local=iso_local(wall_ns()))
+            write_json_atomic(path, old)
+        if old.get("status") == "closed":
+            return path.parent, old
 
     def _c_resume(self, run_dir, source="manual"):
         run_dir = Path(run_dir)
@@ -627,10 +837,18 @@ class Engine(threading.Thread):
                                             f"{meta.get('device', {}).get('serial')}")
             return
         if source == "windows_restart":
-            if not plan.auto_resume_logon or st.get("phase") not in WATCHDOG_RESTART_PHASES:
+            if not plan.auto_resume_logon or not restart_phase_ok(st):
                 self.emit("resume_refused", text="The run is not set to resume after a Windows restart."); return
-            if now_local() >= t_stop:
+            if now_local() >= recovery_deadline(st):
                 self.emit("resume_refused", text="The scheduled stop passed before the spectrometer became available."); return
+        # Requeue any finished day whose report was interrupted by a crash. Only follow
+        # backward links verified against the same device, series, day number and successor.
+        predecessor = self._close_predecessor(run_dir, st)
+        while predecessor:
+            previous, previous_state = predecessor
+            if not (previous / "run_summary.json").exists():
+                self._queue_report(previous)
+            predecessor = self._close_predecessor(previous, previous_state)
         lad = sorted({int(u) for u in meta["ladder_us"]} | set(ladder_us(plan, self.dev.min_us, self.dev.max_us)))
         dl = sorted({int(u) for u in meta.get("dark_ladder_us", meta["ladder_us"])} | set(dark_ladder_us(plan, self.dev.min_us, self.dev.max_us)))
         widened = lad != [int(u) for u in meta["ladder_us"]]
@@ -639,6 +857,8 @@ class Engine(threading.Thread):
                      notes=plan.notes, geometry=plan.geometry, edc=str(info.get("electric_dark_correction")),
                      nlc=str(info.get("nonlinearity_correction")), format_version=FORMAT_VERSION,
                      **{k: getattr(plan, k) for k in SETUP_FIELDS})
+        if plan.series_id:
+            attrs.update(series_id=plan.series_id, day_index=plan.day_index, day_number=DAY_SUFFIX.search(plan.label).group(2))
         files = sorted(str(f) for f in run_dir.glob("spectra_*.h5"))
         w = Writer(run_dir, self.dev.wavelengths, attrs, plan.rotate_min, plan.flush_s, files=files, rows=st.get("rows"),
                    block_rows=round(plan.flush_s / plan.slot_s))
@@ -656,6 +876,8 @@ class Engine(threading.Thread):
                         stop_req=False, segment=seg, dark_sets=list(st.get("dark_sets", [])), pre_done=bool(st.get("pre_done")),
                         last_slot_ns=int(last) if last else None, uncovered=bool(st.get("uncovered")), status="open")
         self.ctx["events"].defer = w.defer
+        self.ctx.update({key: st[key] for key in JOURNAL_FIELDS if key in st})
+        self.ctx["next_plan"] = None if st.get("series_cancelled") else following_day(plan, t_start, t_stop)
         meta.setdefault("resumes", []).append(dict(segment=seg, resumed_local=iso_local(wall_ns()), previous_phase=st.get("phase"),
                                                    previous_status=st.get("status"), last_slot_local=st.get("last_slot_local"),
                                                    gap_since_last_slot_s=gap_s, source=source, app=f"LightKeeper {VERSION}"))
@@ -663,7 +885,8 @@ class Engine(threading.Thread):
         self.auto = plan.auto_exposure
         self.backoff = _backoff_meta(plan, self.lv) is not None; self.low_count = 0
         self.emit("run", dir=str(run_dir), plan=plan.to_dict(), ladder_us=lad, t_start=t_start.isoformat(), t_stop=t_stop.isoformat(),
-                  resumed=True, segment=seg)
+                  resumed=True, segment=seg, previous_day=meta.get("previous_day"),
+                  recovery_until_local=self.ctx.get("recovery_until_local"))
         self.log("resumed", f"segment {seg}; source {source}; previous phase {st.get('phase')} ({st.get('status')}); last slot {st.get('last_slot_local')}"
                             + (f"; gap {gap_s:.0f} s" if gap_s is not None else ""))
         for r in repairs:
@@ -679,9 +902,37 @@ class Engine(threading.Thread):
             h = meta["hot_pixels"]
             self.emit("hot_pixels", hot=h.get("hot", []), cold=h.get("cold", []), int_us=(h.get("sets") or [{}])[-1].get("int_us"),
                       source="dark sets of this run")
-        self._set_int(int(st.get("int_us") or plan.int_ms * 1000), "resume")
+        resume_us = st.get("dark_resume_int_us") if st.get("dark_pause_from") else None
+        self._set_int(int(resume_us or st.get("int_us") or plan.int_ms * 1000), "resume")
         phase = st.get("phase")
-        ended = phase == "POST_RUN" or any(d.get("label") == "post" for d in self.ctx["dark_sets"])
+        if phase == "ROLLOVER" and st.get("next_day_plan"):
+            self.set_state("ROLLOVER", "Resuming transition to the next acquisition day")
+            return
+        if st.get("post_uncover"):
+            if not any(d["label"] == "post" and d.get("complete") for d in self.ctx["dark_sets"]):
+                self.ctx["dark_pause_from"] = "POST_RUN"
+                self.ctx["post_uncover"] = False
+                self.set_state("AWAIT_UNCOVER", "Post-run dark interrupted; uncover to return to the background prompt")
+                return
+            self.ctx.pop("dark_pause_from", None)
+            self.set_state("AWAIT_UNCOVER", "Confirm the input is uncovered before arming the next day")
+            return
+        if st.get("dark_pause_from"):
+            if st.get("dark_target"):
+                self.ctx.pop("dark_target", None)
+                phase = "AWAIT_UNCOVER"
+            paused = "AWAIT_COVER" if phase == "AWAIT_COVER" else "AWAIT_UNCOVER"
+            self.set_state(paused, "Recording is paused; confirm the input position before continuing")
+            return
+        if phase == "DARK" and not self.ctx["uncovered"] and not st.get("pre_done") and plan.pre_darks:
+            self.ctx["dark_pause_from"] = "STANDBY"
+            self.set_state("AWAIT_UNCOVER", "Pre-run dark interrupted; uncover the input before continuing")
+            return
+        if any(d["label"] == "post" and d.get("complete") for d in self.ctx["dark_sets"]):
+            self._finalize("covered post-run darks recorded before interruption")
+            return
+        ended = (phase == "POST_RUN" or st.get("stop_req") or "recording_end_local" in meta
+                 or any(d.get("label") == "post" for d in self.ctx["dark_sets"]))
         if ended:
             self.log("resume_post_run", "recording had already ended; post-run dark set still needed")
             self._end_recording(); return
@@ -700,44 +951,132 @@ class Engine(threading.Thread):
             self._begin_recording()
 
     # ---------------------------------------------------------------- darks
-    def _dark_set(self, label):
-        c = self.ctx; c["dark_session"] += 1; sid = c["dark_session"]
-        c["dark_sets"].append(dict(session=sid, label=label, complete=False, start_local=iso_local(wall_ns())))
+    def _try_night_background(self):
+        """An uncovered count-domain test. Caller owns the local midnight window and retries."""
+        c = self.ctx
+        if not c or self.state != "POST_RUN":
+            return False
+        if any(s.get("complete") and s["label"] in ("night", "post", "manual") for s in c["dark_sets"]):
+            return False
+        restore = self.dev.int_us
+        longest = max(c["dark_ladder"])
+        mask = self._win()
+        native_max = self.dev.max_counts
+        short = None
+        covered = self.darks if any(s.get("complete") and s["label"] != "night" for s in c["dark_sets"]) else {}
+        gate = dict(window_nm=list(AE_WINDOW_NM), percentile=99.5, running_minimum_channels=3,
+                    fraction_native_max=background.LOW_FRACTION, limit_counts=native_max * background.LOW_FRACTION,
+                    saturated_at_counts=self.lv["sat"], native_max_counts=native_max, probe_frames=background.PROBE_FRAMES,
+                    probe_p995_counts=[], exposure_checks={})
+        try:
+            if any(u not in covered for u in c["dark_ladder"]) and longest >= 2 * self.dev.min_us:
+                short_us = self._set_int(self.dev.min_us, "night screening baseline", log=False)
+                short = np.mean([self._scan() for _ in range(background.PROBE_FRAMES)], axis=0)
+                gate["short_reference_us"] = short_us
+
+            def check(y, us):
+                reference = covered.get(us)
+                method = "same-run matched covered dark"
+                if reference is None:
+                    reference = short
+                    method = "fresh minimum-exposure spectrum" if short is not None else "raw counts"
+                level = background.screen_counts(y, reference, mask, native_max, self.lv["sat"])
+                check_info = gate["exposure_checks"].setdefault(us, dict(reference=method, max_p995_counts=level))
+                check_info["max_p995_counts"] = max(check_info["max_p995_counts"], level)
+                return level
+
+            got = self._set_int(longest, "night screening probe", log=False)
+            for _ in range(background.PROBE_FRAMES):
+                gate["probe_p995_counts"].append(check(self._scan(), got))
+            self._dark_set("night", check=check, screening=gate)
+        except background.BrightBackground as exc:
+            self.log("night_background_rejected", str(exc))
+            return False
+        finally:
+            try:
+                self._set_int(restore, "restore after night screening", log=False)
+            finally:
+                if self.state == "DARK":
+                    self.set_state("POST_RUN", "nighttime background screening finished")
+        record = c["dark_sets"][-1]
+        when, model = record["end_local"], self.dev.model
+        text = f"Automated uncovered background recorded at {when} on {model}."
+        if "maya" in model.casefold():
+            text += " Apartment lighting reflected from trees may contribute. Cover the port for a detector dark."
+        else:
+            text += " Sky light may contribute. A covered-port dark can be added later."
+        notice = dict(text=text, acquired_local=when, session=record["session"], model=model,
+                      provisional=True, dir=str(c["dir"]))
+        c["meta"]["background_notification"] = notice
+        self._save_meta()
+        self.log("night_background_recorded", text)
+        self.emit("background_notification", **notice)
+        return True
+
+    def _dark_set(self, label, check=None, screening=None):
+        c = self.ctx
+        c["dark_session"] += 1
+        sid = c["dark_session"]
+        covered = label != "night"
+        record = dict(session=sid, label=label, covered=covered, provisional=not covered,
+                      complete=False, start_local=iso_local(wall_ns()))
+        if screening is not None:
+            record["screening"] = screening
+        c["dark_sets"].append(record)
         restore = self.dev.int_us
         lad = c.get("dark_ladder") or c["ladder"]
-        self.set_state("DARK", f"{label}-run darks: {len(lad)} integration times")
-        self.log("dark_start", f"session {sid} ({label}); {len(lad)} integration times {[u / 1000 for u in lad]} ms")
-        if self.dev.simulated:
+        self.set_state("DARK", f"{label} reference: {len(lad)} integration times")
+        self.log("dark_start", f"session {sid} ({label}); integration times {[u / 1000 for u in lad]} ms")
+        previous_mode = self.dev.mode if self.dev.simulated else None
+        if self.dev.simulated and covered:
             self.dev.mode = "dark"
-        total = sum(dark_scan_count(u, c["plan"].dark_s_per_int) for u in lad); done = 0
-        longest, longest_us = [], 0
-        for us in lad:
-            got = self._set_int(us, "dark set", log=False)
-            n = dark_scan_count(got, c["plan"].dark_s_per_int); acc = 0
-            if us == max(lad):
-                longest, longest_us = [], got
-            for _ in range(n):
-                y = self._scan(); acc = acc + y; done += 1
-                if us == max(lad) and len(longest) < MAX_HOT_PIXEL_SCANS:
-                    longest.append(y)
-                c["writer"].add("dark_scans", dict(t_wall_ns=np.int64(wall_ns()), int_us=np.int32(got), session=np.int32(sid),
-                                                   label=label, spectrum=y.astype(np.float32)))
-                self.emit_scan(y)
-                self.emit("progress", what=f"{label}-run darks {got / 1000:g} ms", frac=done / total)
-                if done % RAW_SUBMIT_FRAMES == 0:
-                    c["writer"].submit()
-            self.darks[got] = acc / n
-            c["writer"].maybe_flush(force=True)
-        if self.dev.simulated:
-            self.dev.mode = "sky"
-        self.emit("darks", darks={k: v.astype(np.float32) for k, v in self.darks.items()})
-        c["dark_sets"][-1].update(complete=True, n_scans=done, end_local=iso_local(wall_ns()))
-        if label == "pre":
-            c["pre_done"] = True
-        self.log("dark_end", f"session {sid} ({label}), {done} scans")
-        if longest:
-            self._hot_from_darks(sid, label, longest, int(longest_us))
-        self._set_int(restore, "after darks", log=False)
+        total = sum(dark_scan_count(u, c["plan"].dark_s_per_int) for u in lad)
+        done = 0
+        means, longest = {}, []
+        try:
+            for us in lad:
+                got = self._set_int(us, "dark set", log=False)
+                n = dark_scan_count(got, c["plan"].dark_s_per_int)
+                acc = 0.0
+                for _ in range(n):
+                    y = self._scan()
+                    returned_ns = wall_ns()
+                    if check is not None:
+                        check(y, got)
+                    done += 1
+                    acc = acc + y
+                    if covered and us == max(lad) and len(longest) < MAX_HOT_PIXEL_SCANS:
+                        longest.append(y)
+                    c["writer"].add("dark_scans", dict(t_wall_ns=np.int64(returned_ns), int_us=np.int32(got),
+                                                       session=np.int32(sid), label=label, spectrum=y.astype(np.float32)))
+                    self.emit_scan(y)
+                    self.emit("progress", what=f"{label} reference {got / 1000:g} ms", frac=done / total)
+                    if done % RAW_SUBMIT_FRAMES == 0:
+                        c["writer"].submit()
+                means[got] = acc / n
+                c["writer"].maybe_flush(force=True)
+            record.update(complete=True, n_scans=done, end_local=iso_local(wall_ns()))
+            if label == "pre":
+                c["pre_done"] = True
+            if covered:
+                self.darks = means
+                self.emit("darks", darks={k: v.astype(np.float32) for k, v in means.items()})
+            self.log("dark_end", f"session {sid} ({label}), {done} scans")
+            if longest:
+                self._hot_from_darks(sid, label, longest, got)
+        except Exception as exc:
+            record.update(error=str(exc), n_scans=done, end_local=iso_local(wall_ns()))
+            self.log("dark_set_failed", f"session {sid} ({label}): {exc}")
+            raise
+        finally:
+            if self.dev.simulated:
+                self.dev.mode = previous_mode
+            try:
+                c["meta"]["dark_sets"] = c["dark_sets"]
+                self._save_meta()
+                self._save_state()
+            finally:
+                self._set_int(restore, "after darks", log=False)
 
     def _hot_from_darks(self, sid, label, scans, int_us):
         """Hot/cold pixels from one dark set; the run keeps the union over its sets (metadata only, raw data untouched)."""
@@ -872,10 +1211,11 @@ class Engine(threading.Thread):
         c = self.ctx; w = c["writer"]; t0 = mono_ns()
         self.log("writer_backlog", f"{w.backlog_bytes() / 2 ** 20:.0f} MB not yet written; acquisition paused until the disk catches up")
         self.emit("error", text="the data disk has fallen behind: acquisition is paused. Check the drive that holds the run.")
-        while w.backlog_bytes() > WRITE_BACKLOG_BYTES / 2 and self.ctx is c and not c["stop_req"] and now_local() < c["t_stop"]:
+        while (w.backlog_bytes() > WRITE_BACKLOG_BYTES / 2 and self.ctx is c and self.state in ("RECORDING", "BURST")
+               and not c["stop_req"] and now_local() < c["t_stop"]):
             time.sleep(0.2)
             self._drain()
-        if self.ctx is not c:
+        if self.ctx is not c or self.state not in ("RECORDING", "BURST"):
             return False
         self.log("writer_backlog_end", f"paused {(mono_ns() - t0) / 1e9:.1f} s")
         c["k"] = max(c["k"], int((mono_ns() - c["m0"]) // c["slot_ns"]) + 1)
@@ -922,7 +1262,7 @@ class Engine(threading.Thread):
         t_end = mono_ns() + int(p.burst_s * 1e9); n = 0; w.submit()
         t_stop_ns = wall_ns() + int((c["t_stop"] - now_local()).total_seconds() * 1e9)
         try:
-            while mono_ns() < t_end and not c["stop_req"] and wall_ns() < t_stop_ns:
+            while mono_ns() < t_end and not c["stop_req"] and wall_ns() < t_stop_ns and "pending_dark_pause" not in c:
                 y = self._scan(); n += 1
                 w.add("burst", dict(t_wall_ns=np.int64(wall_ns()), int_us=np.int32(us), burst_id=np.int32(bid), spectrum=y.astype(np.float32)))
                 self.emit_scan(y)
@@ -944,6 +1284,8 @@ class Engine(threading.Thread):
         c["k"] = int((mono_ns() - c["m0"]) // c["slot_ns"]) + 1
         if self.state == "BURST":
             self.set_state("RECORDING")
+        if "pending_dark_pause" in c:
+            self._c_pause_dark(c.pop("pending_dark_pause"))
 
     def _clock_check(self, when, sync=False):
         """SNTP offset at Start, hourly and at Stop. Hourly runs in a thread so a slow network never delays a slot."""
@@ -985,46 +1327,185 @@ class Engine(threading.Thread):
                          n_bursts=c["burst_id"], integration_times_used_ms=sorted(u / 1000 for u in c["used_us"]))
         (c["dir"] / "run_metadata.json").write_text(json.dumps(c["meta"], indent=1, default=str))
         if c["plan"].post_darks:
-            c["post_wait_ns"] = wall_ns()
-            self.set_state("POST_RUN", "cover the input and record post-run darks (or skip)")
+            c.setdefault("post_wait_ns", wall_ns())
+            self.set_state("POST_RUN", "Recording finished. Choose Take covered dark to pause background checks.")
             self.emit("need_post_dark")
         else:
             self._finalize("post-run darks not planned")
+
+    def _tick_post_run(self):
+        c = self.ctx
+        now = now_local().timestamp()
+        next_plan = c.get("next_plan")
+        next_start = next_plan.start_dt().timestamp() if next_plan else float("inf")
+        if now >= next_start - 60:
+            self.log("background_deferred", "Arming next acquisition; a covered dark can be added later")
+            self._finalize("next acquisition due"); return
+        plan = c["plan"]
+        if not plan.auto_background or not c["uncovered"]:
+            return
+        ended = dt.datetime.fromisoformat(c["meta"]["recording_end_local"])
+        begin, end = night_background_window(min(ended, c["t_stop"]))
+        model = str(c["meta"]["device"].get("model", "")).upper().replace(" ", "").replace("-", "")
+        early = plan.early_sky_background and "USB650" in model
+        earliest = min(begin.timestamp(), ended.timestamp() + 60) if early else begin.timestamp()
+        if now < earliest:
+            return
+        # A completed manual run dark satisfies the fallback; pre-run darks still get a post-run check.
+        if any(d.get("complete") and d["label"] in ("manual", "post", "night") for d in c["dark_sets"]):
+            self._finalize("existing background retained"); return
+        if now >= end.timestamp():
+            if not c.get("night_window_reported"):
+                self.log("background_window_missed", "No qualifying night background; covered dark requested")
+                self.emit("background_missed", dir=str(c["dir"]))
+                c["night_window_reported"] = True
+                self._save_state()
+            if next_plan:
+                self._finalize("night background unavailable")
+            return
+        # The full dark ladder excludes the probe and the exposure-settling frames on restoration.
+        longest = max(c["dark_ladder"])
+        probe_frames = background.PROBE_FRAMES + DISCARD
+        extra_us = probe_frames * (longest + self.dev.min_us) + 2 * DISCARD * self.dev.int_us
+        duration = dark_session_seconds(c["dark_ladder"], plan.dark_s_per_int) + extra_us / 1e6
+        if min(end.timestamp(), next_start - 60) - now <= duration or now < c.get("next_probe_at", 0):
+            return
+        c["next_probe_at"] = now + 300
+        if self._try_night_background():
+            self._finalize("automated night background recorded")
+
+    def _advance_day(self):
+        """The predecessor stays recoverable until the successor's journal exists on disk."""
+        c = self.ctx
+        next_plan = RunPlan.from_dict(c["next_day_plan"])
+        folder = c["dir"].parent / c["next_day_dir"]
+        if folder.parent != c["dir"].parent or folder.name == c["dir"].name:
+            raise ValueError("Invalid next acquisition folder in run journal")
+        st = read_json(folder / "run_state.json") or {}
+        known = (st.get("series_id") == next_plan.series_id and st.get("day_index") == next_plan.day_index
+                 and st.get("previous_day") == c["dir"].name and st.get("serial") == c["meta"]["device"]["serial"])
+        if folder.exists() and not known:
+            # Crash before creating the child's journal, or another owner chose that name. Preserve the directory.
+            folder = self._daily_dir(folder.parent, next_plan.start_dt(), next_plan.label)
+            c["next_day_dir"] = folder.name
+            self._save_state()
+        if not known and next_plan.stop_dt().timestamp() <= now_local().timestamp():
+            # A prolonged outage can expire several windows. Stay on the original calendar.
+            self.log("day_missed", f"{next_plan.label}: scheduled stop passed while recorder was unavailable")
+            future = following_day(next_plan, next_plan.start_dt(), next_plan.stop_dt())
+            if future:
+                c.update(next_day_plan=future.to_dict(), next_day_dir=self._daily_dir(folder.parent, future.start_dt(), future.label).name,
+                         retry_rollover_at=0)
+                self._save_state()
+                return
+            c.pop("next_day_dir", None); c.pop("next_day_plan", None)
+            next_plan = None
+        if not c["writer"].closed:
+            c["writer"].close()
+        if not (c["dir"] / "run_summary.json").exists():
+            self._queue_report(c["dir"])
+        if next_plan is None or (known and st.get("status") != "open"):
+            self._wait_for_reports()
+            self._save_state(status="closed")
+            self.ctx = None
+            self.emit("run_closed", dir=str(c["dir"]), rows=c["writer"].snapshot()[0])
+            prevent_sleep(False)
+            self.set_state("PREVIEW")
+            return
+        self.ctx = None
+        self.state = "IDLE"
+        try:
+            if known:
+                self._c_resume(folder, source="supervisor_restart")
+            else:
+                self._c_start(next_plan.to_dict(), previous_day=c["dir"].name, reserved_dir=folder)
+            child = read_json(folder / "run_state.json") or {}
+            if child.get("series_id") != next_plan.series_id or (not self.ctx and child.get("status") != "closed"):
+                raise RuntimeError(f"Could not arm {folder.name}; retaining predecessor for retry")
+        except Exception:
+            if self.ctx and self.ctx is not c:
+                self._close_writer()
+            self.ctx, self.state = c, "ROLLOVER"
+            raise
+        old_state = read_json(c["dir"] / "run_state.json")
+        old_state.update(status="closed", updated_local=iso_local(wall_ns()))
+        write_json_atomic(c["dir"] / "run_state.json", old_state)
+        self.emit("day_closed", dir=str(c["dir"]), next_dir=str(folder), rows=c["writer"].snapshot()[0])
 
     def _finalize(self, why):
         c = self.ctx
         if c is None:
             return
-        c["writer"].maybe_flush(force=True)
+        if not c["writer"].closed:
+            c["writer"].maybe_flush(force=True)
         c["meta"].update(final_local=iso_local(wall_ns()), finalize_reason=why, files=c["writer"].files,
                          rows=c["writer"].rows, dark_sessions=c["dark_session"])
         (c["dir"] / "run_metadata.json").write_text(json.dumps(c["meta"], indent=1, default=str))
-        self._save_state(status="closed")
+        next_plan = c.get("next_plan")
+        if next_plan:
+            folder = self._daily_dir(c["dir"].parent, next_plan.start_dt(), next_plan.label)
+            c.update(next_day_dir=folder.name, next_day_plan=next_plan.to_dict())
+            self.set_state("ROLLOVER", f"Arming {next_plan.label}")
+        else:
+            self._save_state(status="closed")
         self._close_writer()
-        figures = {}
-        try:
-            from .runplots import export_run_figures
-
-            figures = export_run_figures(c["dir"], c["meta"])
-        except Exception as e:
-            self.log("run_figures_failed", repr(e))
-        try:                                     # one file that answers "was this a good run?"; never fatal
-            summ = runview.summarize(c["dir"], c["meta"])
-            if figures:
-                summ["spectrograms"] = figures
-            write_json_atomic(c["dir"] / "run_summary.json", summ)
-            self.log("run_summary", f"usable {summ.get('usable_light', {}).get('first_local', '-')} to "
-                                    f"{summ.get('usable_light', {}).get('last_local', '-')}, {summ['slots']['recorded']} slots, "
-                                    f"{len(summ['integration_changes'])} integration changes")
-        except Exception as e:
-            self.log("run_summary_failed", repr(e))
         self.log("run_closed", why)
+        if next_plan:
+            self._advance_day()
+            return
+        self._queue_report(c["dir"])
+        self._wait_for_reports()
         self.emit("run_closed", dir=str(c["dir"]), rows=c["writer"].snapshot()[0])
         self.ctx = None
         prevent_sleep(False)
         self.set_state("PREVIEW" if self.dev is not None else "DISCONNECTED")
 
+    def _queue_report(self, folder):
+        if folder not in self._report_jobs:
+            self._report_jobs[folder] = self._report_pool.submit(self._write_report, folder)
+
+    def _wait_for_reports(self):
+        for folder, job in self._report_jobs.items():
+            try:
+                job.result()
+            except Exception as exc:
+                self.emit("error", text=f"Reporting for {folder}: {exc!r}")
+
+    def _write_report(self, folder):
+        # The recorder can already own another day's context. Read the finalized metadata
+        # and write every artifact and event exclusively in the completed day's directory.
+        meta = read_json(folder / "run_metadata.json")
+        if not meta:
+            raise OSError(f"Missing report metadata in {folder}")
+        events = Events(folder / "events.csv")
+
+        def note(kind, detail):
+            self.emit("log", text=f"{folder.name} {events(kind, detail)}")
+
+        # A covered reference added after closure belongs to later reanalysis.
+        # Give the original figures and summary the same acquisition-time inputs,
+        # even when a report runs concurrently with the next day.
+        files = sorted(p for p in folder.glob("spectra_*.h5") if not p.name.startswith("spectra_late_"))
+        figures = {}
+        try:
+            from .runplots import export_run_figures
+
+            figures = export_run_figures(folder, meta, files=files)
+        except Exception as e:
+            note("run_figures_failed", repr(e))
+        try:                                     # one file that answers "was this a good run?"; never fatal
+            summ = runview.summarize(folder, meta, files=files)
+            if figures:
+                summ["spectrograms"] = figures
+            write_json_atomic(folder / "run_summary.json", summ)
+            note("run_summary", f"usable {summ.get('usable_light', {}).get('first_local', '-')} to "
+                                    f"{summ.get('usable_light', {}).get('last_local', '-')}, {summ['slots']['recorded']} slots, "
+                                    f"{len(summ['integration_changes'])} integration changes")
+        except Exception as e:
+            note("run_summary_failed", repr(e))
+
     def _shutdown(self):
+        self._report_pool.shutdown(wait=True)
         prevent_sleep(False)
         if self.dev is not None:
             try:

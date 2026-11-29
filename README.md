@@ -85,10 +85,11 @@ You need:
    Launching it again restores and brings forward the existing window, including any open question. Only one window opens per
    settings home (`LIGHTKEEPER_HOME`, or the default local app-data folder); background recording continues independently.
 2. **Live view.** Connect, start the live view, aim the fiber and check the exposure.
-3. **Plan.** Fill in the run: label, site, start and stop, and the setup fields. Then check the **Schedule** tab.
+3. **Plan.** Enter the label, site, daily start and stop, and **Number of days**. Check the **Schedule** tab. A series writes a dated folder and numbered spectra files for each day, beginning with `day_01` for a new label.
 4. **Start run…** Cover the input for the pre-run dark set. Uncover it when asked, then press **Continue**. The run
    waits in STANDBY until the start time.
-5. **After the stop time,** cover the input again for the post-run dark set.
+5. **Backgrounds.** At the daily stop, choose **Take covered dark** or **Later**. Wait for the paused prompt before covering the port. With **Try a midnight background** selected, the recorder screens the open-port signal near local midnight and reports a qualifying capture. A sky-facing USB650 also offers an earlier low-light check.
+6. **Later covered darks.** Use the dark control during acquisition, or open **More → Add covered dark to a finished run…** and select the day's folder.
 
 | Setting | Environment variable | Default |
 |---|---|---|

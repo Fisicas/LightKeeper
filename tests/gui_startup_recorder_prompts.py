@@ -31,36 +31,63 @@ def pump(seconds):
         time.sleep(0.005)
 
 
-for state, event, command in (("POST_RUN", "need_post_dark", "post_dark"),
-                               ("AWAIT_UNCOVER", "state", "continue")):
+for state, command in (("POST_RUN", "pause_dark"), ("AWAIT_COVER", "collect_dark"), ("AWAIT_UNCOVER", "continue")):
     _, w, sp = splash.start([sys.argv[0]])
-    asked, sent = [], []
-
-    def ask(*args):
-        assert not sp.isVisible(), "Recorder question appeared under the splash"
-        asked.append(args[0])
-        return True
-
-    w._ask = ask
+    sent = []
     w._cmd = lambda *args: sent.append(args)
     w._apply_snapshot(dict(state=state))
-    w._handle(dict(type=event, state=state))  # snapshot and live event may both request the same question
+    w._handle(dict(type="state", state=state))
     pump(0.12)
     assert sp.isVisible() and not w._started
-    assert not asked and not sent, (asked, sent)
-    assert len(w._on_started) == 2, w._on_started  # resume callback plus one deduplicated recorder question
+    assert w.dark_prompt.isHidden() and not sent
+    assert w._on_started.count(w._queue_dark_prompt) == 1
     pump(0.7)
     assert not sp.isVisible() and w._started
-    assert len(asked) == 1 and sent == [(command,)], (asked, sent)
-    print(f"PASS {state}: splash closed before one question and {command}", flush=True)
-    # A stale deferred question must not send commands after the state changes.
-    asked.clear(); sent.clear()
-    w._started = False
-    w._ask_post_dark() if state == "POST_RUN" else w._ask_uncover()
+    assert w.dark_prompt.isVisible() and not sent
+    if state == "POST_RUN":
+        w.btn_dark_later.click()
+        assert w.dark_prompt.isHidden() and not sent
+        w._request_run_dark()
+        assert w.dark_prompt.isVisible()
+    w.btn_dark_confirm.click()
+    assert sent == [(command,)], sent
+    print(f"PASS {state}: splash closed before one nonmodal prompt, click sent {command}", flush=True)
+    # A state change hides controls immediately, including transitions while the window is unattended.
     w._set_state("DISCONNECTED")
-    w.startup_finished()
-    assert not asked and not sent
+    assert w.dark_prompt.isHidden()
     w.close()
     app.processEvents()
 
+w = ui.Window()
+w.show()
+app.processEvents()
+w.btn_setup.click()
+assert w.setup.isHidden() and w.btn_setup.text() == "Show setup"
+w.btn_setup.click()
+assert w.setup.isVisible() and w.btn_setup.text() == "Hide setup"
+assert w.btn_load_setup.text() == "Load setup from a run…"
+w.run_days.setValue(3)
+assert w._plan().run_days == 3 and w._plan().auto_background
+w.info["model"] = "USB650"
+w._sky_background_option()
+assert w.cb_sky_background.isEnabled()
+w.cb_sky_background.setChecked(True)
+assert w._plan().early_sky_background
+w.info["model"] = "MayaPro2000"
+w._sky_background_option()
+assert not w._plan().early_sky_background
+w.cb_post.setChecked(False)
+assert not w._plan().auto_background
+w._handle(dict(type="background_notification", text="Background at 00:01."))
+assert "00:01" in w.statusBar().currentMessage()
+from lightkeeper.procs import app_home, write_json_atomic
+notice = dict(serial="SIM-TEST", acquired_local="2026-11-29T00:01:23-05:00", text="Check the canopy background.")
+write_json_atomic(app_home() / "logs" / "background_SIM-TEST.json", notice)
+w._read_background_notices()
+assert w.statusBar().currentMessage() == notice["text"]
+w._read_background_notices()
+w._handle(dict(notice, type="background_notification"))
+assert w.log_box.toPlainText().count(notice["text"]) == 1
+w.close()
+app.processEvents()
 print("PASS recorder startup prompts", flush=True)

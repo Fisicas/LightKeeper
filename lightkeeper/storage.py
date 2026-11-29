@@ -241,7 +241,8 @@ class Writer:
         t = local_dt(t_ns)
         m = (t.hour * 60 + t.minute) // self.rotate_min * self.rotate_min
         # fold = 1: second pass through the repeated hour at the autumn DST change -> "...0100b.h5" (sorts after "...0100.h5")
-        return self.dir / f"spectra_{t:%Y%m%d}_{m // 60:02d}{m % 60:02d}{'b' if t.fold else ''}.h5"
+        day = f"_day_{self.attrs['day_number']}" if "day_number" in self.attrs else ""
+        return self.dir / f"spectra_{t:%Y%m%d}_{m // 60:02d}{m % 60:02d}{'b' if t.fold else ''}{day}.h5"
 
     def add(self, table: str, row: dict):
         self.buf.setdefault(table, []).append(row)

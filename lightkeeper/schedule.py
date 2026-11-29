@@ -35,10 +35,20 @@ DEFAULT_OUT_DIR = os.environ.get("LIGHTKEEPER_DATA_ROOT") or str(Path.home() / "
 DEFAULT_SITE = _env_site()   # "lat,lon" in LIGHTKEEPER_SITE; the window remembers the last site used
 
 
+DAY_SUFFIX = re.compile(r"((?<![A-Za-z])day[ _-]?)(\d+)\s*$", re.IGNORECASE)
+
+
 def next_label(label: str) -> str:
     """The next run's label: a trailing 'day N' counts up ('canopy day 2' -> 'canopy day 3'); anything else stays."""
-    m = re.search(r"((?<![A-Za-z])day[ _-]?)(\d+)\s*$", label, re.IGNORECASE)
-    return f"{label[:m.start()]}{m.group(1)}{int(m.group(2)) + 1}" if m else label
+    m = DAY_SUFFIX.search(label)
+    return f"{label[:m.start()]}{m.group(1)}{int(m.group(2)) + 1:0{len(m.group(2))}d}" if m else label
+
+
+def first_day_label(label: str) -> str:
+    m = DAY_SUFFIX.search(label)
+    if m:
+        return f"{label[:m.start()]}{m.group(1)}{m.group(2).zfill(2)}"
+    return f"{label} day 01"
 
 
 def next_clock_time(iso: str, after: dt.datetime) -> dt.datetime:
@@ -119,6 +129,14 @@ class RunPlan:
     resolved_stop_local: str = ""
     out_dir_location: dict | None = None  # selected volume and relative path, checked again before run creation
 
+    run_days: int = 1                # calendar days including the first acquisition
+    day_index: int = 1
+    series_id: str = ""
+    series_until_local: str = ""
+    series_pre_darks: bool | None = None
+    early_sky_background: bool = False
+    auto_background: bool = False    # older plans retain their manual-only behavior
+
     def to_dict(self):
         return dc.asdict(self)
 
@@ -146,6 +164,40 @@ class RunPlan:
             return next_sun_event(self.stop_event, t0 - dt.timedelta(minutes=self.stop_offset_min), self.site_lat, self.site_lon) \
                 + dt.timedelta(minutes=self.stop_offset_min)
         return _aware(self.stop_local)
+
+
+def following_day(plan: RunPlan, start: dt.datetime, stop: dt.datetime) -> RunPlan | None:
+    """Resolve the following local calendar day from the plan's clock times or solar events."""
+    if plan.day_index >= plan.run_days:
+        return None
+
+    def advance(previous, event, offset, clock_iso):
+        previous = previous.astimezone(LOCAL_TZ)
+        day = (previous - dt.timedelta(minutes=offset if event else 0)).date() + dt.timedelta(days=1)
+        if event:
+            crossing = sun_events(day, plan.site_lat, plan.site_lon).get(event)
+            if crossing is None:
+                raise ValueError(f"No {event} on {day} at the selected site")
+            return crossing + dt.timedelta(minutes=offset)
+        clock = _aware(clock_iso).astimezone(LOCAL_TZ).time() if clock_iso else previous.time()
+        nominal = dt.datetime.combine(day, clock.replace(tzinfo=None), LOCAL_TZ)
+        return dt.datetime.fromtimestamp(nominal.timestamp(), LOCAL_TZ)  # normalize a missing spring hour
+
+    start1 = advance(start, plan.start_event, plan.start_offset_min, plan.start_local)
+    stop1 = advance(stop, plan.stop_event, plan.stop_offset_min, plan.stop_local)
+    if start1.timestamp() < stop.timestamp() or stop1.timestamp() <= start1.timestamp():
+        raise ValueError("Daily acquisitions must have a positive duration and must not overlap")
+    return dc.replace(plan, day_index=plan.day_index + 1, label=next_label(plan.label), start_now=False,
+                      start_local=plan.start_local or start.isoformat(), stop_local=plan.stop_local or stop.isoformat(),
+                      resolved_start_local=start1.isoformat(), resolved_stop_local=stop1.isoformat(), pre_darks=False)
+
+
+def night_background_window(stop: dt.datetime) -> tuple[dt.datetime, dt.datetime]:
+    """First local midnight window at or after the daily stop, including a stop inside the window."""
+    local = stop.astimezone(LOCAL_TZ)
+    day = local.date() + dt.timedelta(days=int(local.hour >= 1))
+    return (dt.datetime.combine(day, dt.time(0), LOCAL_TZ),
+            dt.datetime.combine(day, dt.time(1), LOCAL_TZ))
 
 
 def _aware(s: str) -> dt.datetime:

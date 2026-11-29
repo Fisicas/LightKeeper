@@ -42,7 +42,7 @@ from .procs import (app_home, entry_args, gui_python, live_sessions, needs_watch
                     supervisor_alive, watched_runs, watchdog_off,  # noqa: E402
                     write_json_atomic)
 from .schedule import (SETUP_FIELDS, DEFAULT_LADDER_MS, DEFAULT_OUT_DIR, DEFAULT_SITE, SUN_EVENTS, RunPlan, estimates, next_clock_time, old_acquisition_defaults,  # noqa: E402
-                       next_label, old_default_times, solar_day, sun_events)
+                       first_day_label, following_day, next_label, old_default_times, solar_day, sun_events)
 from .storage import LOCAL_TZ, local_dt  # noqa: E402
 
 from . import display, hotpix, runview, theme, weather  # noqa: E402
@@ -54,7 +54,7 @@ STYLESHEET = theme.STYLESHEET
 STATE = theme.STATE
 matplotlib.rcParams.update(theme.mpl_rc())
 LIVE_START_MS = 100       # live view on opening: fixed integration, one scan per update (no averaging)
-RUN_STATES = ("DARK", "AWAIT_UNCOVER", "STANDBY", "RECORDING", "BURST", "POST_RUN", "WAITING_DEVICE")
+RUN_STATES = ("DARK", "AWAIT_COVER", "AWAIT_UNCOVER", "STANDBY", "RECORDING", "BURST", "POST_RUN", "ROLLOVER", "WAITING_DEVICE")
 RECENT_CMAP = matplotlib.colors.LinearSegmentedColormap.from_list("lk_recent", ["#3d4652", "#8c7448", LAMP])
 THOUSANDS = matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}")
 
@@ -316,6 +316,11 @@ class Window(Q.QMainWindow):
         self.slots = []; self.spectra = []; self.spec_stride = 1; self._slot_count = 0; self._dirty_ts = False
         self.run_dir = None; self.plan = None; self.run_plan = None; self.run_times = None; self.cal = {}; self.cal_result = None; self.n_bursts = 0; self._last_ts_draw = 0.0
         self._dialog = False; self._last_live = 0; self._scan_new = False
+        self._prompt_detail = ""
+        self._post_deferred = False
+        self._dark_prompt_timer = QtCore.QTimer(self)
+        self._dark_prompt_timer.setSingleShot(True)
+        self._dark_prompt_timer.timeout.connect(self._show_dark_prompt)
         self._edge_layout = None
         self._repeat_save = None
         self._setup_scrolled = 0.0
@@ -344,6 +349,7 @@ class Window(Q.QMainWindow):
         if not self._try_attach():
             self._refresh_devices()
             self._when_started(lambda: QtCore.QTimer.singleShot(700, self._offer_resume))
+        self._when_started(self._read_background_notices)
         self._update_schedule()
 
     # =================================================================== layout
@@ -449,6 +455,10 @@ class Window(Q.QMainWindow):
         a, b, txt = self._time_window()
         self._log(f"opened {r['name']} read-only: {r['n_slots']:,} slots in {len(r['files'])} files, darks from the {r['dark_source']}; "
                   f"showing {txt}")
+        meta = read_json(Path(r["dir"]) / "run_metadata.json") or {}
+        notice = meta.get("background_notification") or {}
+        if notice.get("text"):
+            self._log(f"Background notice at acquisition: {notice['text']}")
         self._scrub_t = None; self._draw_recent()
         self._redraw_ranged(); self.tabs.setCurrentIndex(1)
 
@@ -521,6 +531,10 @@ class Window(Q.QMainWindow):
         self.clock = Q.QLabel(""); self.clock.setObjectName("clock"); self.clock.setMinimumWidth(80)
         self.clock.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter); top.addWidget(self.clock)
         top.addSpacing(8)
+        self.btn_run_dark = Q.QPushButton("Take covered dark…")
+        self.btn_run_dark.setToolTip("Pause this recorder. Wait for the cover prompt before touching the input.")
+        self.btn_run_dark.clicked.connect(self._request_run_dark)
+        top.addWidget(self.btn_run_dark)
         self.btn_setup = Q.QPushButton("Hide setup"); self.btn_setup.setObjectName("flat"); self.btn_setup.setToolTip("Show or hide the setup panel (Ctrl+B)")
         self.btn_setup.clicked.connect(lambda: self._set_setup_visible(not self.setup.isVisible())); top.addWidget(self.btn_setup)
         more = Q.QToolButton(); more.setText("More"); more.setObjectName("flat"); more.setPopupMode(Q.QToolButton.ToolButtonPopupMode.InstantPopup)
@@ -528,6 +542,7 @@ class Window(Q.QMainWindow):
         self.a_open_run = m.addAction("Open run folder", lambda: self.run_dir and os.startfile(self.run_dir))
         m.addAction("Resume an unfinished run…", self._resume_dialog)
         m.addAction("Open a recorded run (read-only)…", self._open_recorded_run)
+        self.a_late_dark = m.addAction("Add covered dark to a finished run…", self._add_late_dark)
         m.addAction("Fetch weather for a run…", self._weather_dialog)
         m.addAction("Open CzernyScope…", self._open_spectrometer_live)
         self.a_close_rec = m.addAction("Close the recorded run", self._close_recorded_run); self.a_close_rec.setEnabled(False)
@@ -549,6 +564,23 @@ class Window(Q.QMainWindow):
         self.next_lbl = Q.QLabel(""); self.next_lbl.setObjectName("secondary"); self.next_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
         self.link_lbl = Q.QLabel(""); self.link_lbl.setObjectName("metric_label"); self.link_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
         nv.addWidget(self.next_lbl); nv.addWidget(self.link_lbl); row.addLayout(nv)
+        self.dark_prompt = Q.QWidget()
+        actions = Q.QHBoxLayout(self.dark_prompt)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.dark_prompt_text = Q.QLabel()
+        self.dark_prompt_text.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.dark_prompt_text.setWordWrap(True)
+        actions.addWidget(self.dark_prompt_text, 1)
+        self.btn_dark_confirm = Q.QPushButton()
+        self.btn_dark_confirm.clicked.connect(self._confirm_run_dark)
+        self.btn_dark_later = Q.QPushButton("Later")
+        self.btn_dark_later.clicked.connect(self._defer_run_dark)
+        self.btn_dark_skip = Q.QPushButton()
+        self.btn_dark_skip.clicked.connect(self._skip_run_dark)
+        for button in (self.btn_dark_confirm, self.btn_dark_later, self.btn_dark_skip):
+            actions.addWidget(button)
+        self.dark_prompt.hide()
+        outer.addWidget(self.dark_prompt)
         return f
 
     def _open_spectrometer_live(self):
@@ -645,13 +677,13 @@ class Window(Q.QMainWindow):
         f = form(lay)
         self.setup_src = Q.QLabel(""); self.setup_src.setObjectName("secondary"); self.setup_src.setWordWrap(True); self.setup_src.setVisible(False)
         f.addRow(self.setup_src)
-        self.btn_setup = Q.QToolButton(); self.btn_setup.setText("Load setup from a run…")
-        self.btn_setup.setPopupMode(Q.QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.btn_setup.setToolTip("Copy the settings of an earlier run into this panel. You can also drop a run folder or its "
+        self.btn_load_setup = Q.QToolButton(); self.btn_load_setup.setText("Load setup from a run…")
+        self.btn_load_setup.setPopupMode(Q.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn_load_setup.setToolTip("Copy the settings of an earlier run into this panel. You can also drop a run folder or its "
                                   "run_metadata.json anywhere on the window.")
-        self.setup_menu = Q.QMenu(self.btn_setup); self.setup_menu.aboutToShow.connect(self._fill_setup_menu)
-        self.btn_setup.setMenu(self.setup_menu)
-        f.addRow(self.btn_setup)
+        self.setup_menu = Q.QMenu(self.btn_load_setup); self.setup_menu.aboutToShow.connect(self._fill_setup_menu)
+        self.btn_load_setup.setMenu(self.setup_menu)
+        f.addRow(self.btn_load_setup)
         self.label_edit = Q.QLineEdit(""); self.label_edit.setPlaceholderText("e.g. rooftop_south_diffuser"); f.addRow("Label", self.label_edit)
         self.geom_edit = Q.QLineEdit(""); self.geom_edit.setPlaceholderText("e.g. 50 um fiber + diffuser, facing south"); f.addRow("Geometry", self.geom_edit)
         self.geom_edit.setCursorPosition(0)
@@ -685,6 +717,10 @@ class Window(Q.QMainWindow):
 
         section(lay, "Schedule")
         self.f_sched = f = form(lay)
+        self.run_days = IntSpin()
+        self.run_days.setRange(1, 366)
+        self.run_days.setToolTip("Repeat the schedule on consecutive local dates. Each day gets its own run folder.")
+        f.addRow("Number of days", self.run_days)
         events = list(SUN_EVENTS)
         self.start_mode = Combo(); self.start_mode.addItems(["Now, after the pre-run darks", "At a set time", "At a sun event"])
         self.start_mode.setCurrentIndex(2); f.addRow("Start", self.start_mode)
@@ -746,6 +782,19 @@ class Window(Q.QMainWindow):
         self.cb_pre = Q.QCheckBox("Before"); self.cb_post = Q.QCheckBox("After")
         self.cb_pre.setChecked(True); self.cb_post.setChecked(True)
         f.addRow("Dark sets", hbox(self.cb_pre, self.cb_post, stretch_first=False))
+        self.cb_background = Q.QCheckBox("Try a midnight background")
+        self.cb_background.setChecked(True)
+        self.cb_background.setToolTip("If a covered dark is deferred, the recorder can sample low light near local midnight. "
+                                      "The open-port spectrum is saved as an ambient background.")
+        self.cb_post.toggled.connect(self.cb_background.setEnabled)
+        f.addRow("", self.cb_background)
+        self.cb_sky_background = Q.QCheckBox("Allow an earlier sky background")
+        self.cb_sky_background.setToolTip("For a sky-facing USB650, begin checking for low light after recording ends. "
+                                          "Leave this off to reserve the evening for manual collection.")
+        f.addRow("", self.cb_sky_background)
+        self.cb_post.toggled.connect(self._sky_background_option)
+        self.cb_background.toggled.connect(self._sky_background_option)
+        self._sky_background_option()
 
         self.btn_adv = Q.QPushButton("Show advanced settings"); self.btn_adv.setObjectName("flat"); self.btn_adv.setCheckable(True)
         lay.addWidget(self.btn_adv, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
@@ -803,11 +852,11 @@ class Window(Q.QMainWindow):
             wdg.valueChanged.connect(self._update_schedule)
         for wdg in (self.start_edit, self.stop_edit):
             wdg.dateTimeChanged.connect(self._update_schedule)
-        for wdg in (self.slot_spin, self.min_spin, self.max_spin, self.burst_every, self.burst_off, self.burst_s, self.burst_int, self.dark_s,
+        for wdg in (self.run_days, self.slot_spin, self.min_spin, self.max_spin, self.burst_every, self.burst_off, self.burst_s, self.burst_int, self.dark_s,
                     self.run_int, self.long_dark, self.backoff_step, self.backoff_min, self.burst_min):
             wdg.valueChanged.connect(self._update_schedule)
         self.run_exp.currentIndexChanged.connect(self._update_schedule)
-        for wdg in (self.cb_sd, self.cb_pre, self.cb_post, self.cb_all):
+        for wdg in (self.cb_sd, self.cb_pre, self.cb_post, self.cb_background, self.cb_sky_background, self.cb_all):
             wdg.toggled.connect(self._update_schedule)
         self.ladder_edit.editingFinished.connect(self._update_schedule)
         self._schedule_rows()
@@ -816,6 +865,12 @@ class Window(Q.QMainWindow):
         frame.setFixedWidth(min(SETUP_MAX_W, max(SETUP_MIN_W, need)))
         w.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Preferred)
         return frame
+
+    def _sky_background_option(self):
+        enabled = (str(self.info.get("model", "")).strip().casefold() == "usb650"
+                   and self.cb_post.isChecked() and self.cb_background.isChecked())
+        self.cb_sky_background.setVisible(enabled)
+        self.cb_sky_background.setEnabled(enabled)
 
     def _sat(self) -> float:
         """Saturation level of the connected spectrometer (12-bit USB650: 3,749; 16-bit: 60,000)."""
@@ -1011,6 +1066,9 @@ class Window(Q.QMainWindow):
                 if key in p and p[key] is not None:
                     fn(p[key])
             put("label", lambda v: self.label_edit.setText(next_label(str(v))))
+            self.run_days.setValue(int(p.get("run_days", 1)))
+            self.cb_background.setChecked(bool(p.get("auto_background", True)))
+            self.cb_sky_background.setChecked(bool(p.get("early_sky_background", False)))
             put("geometry", self.geom_edit.setText); put("notes", self.notes_edit.setText); put("diffuser_id", self.diff_edit.setText)
             for k, s in self.setup_spins.items():
                 if k in p:
@@ -1027,6 +1085,8 @@ class Window(Q.QMainWindow):
             for k, c in (("edc", self.cb_edc), ("nlc", self.cb_nlc), ("store_sd", self.cb_sd), ("pre_darks", self.cb_pre),
                          ("post_darks", self.cb_post), ("auto_resume_logon", self.cb_logon), ("save_all_frames", self.cb_all)):
                 put(k, lambda v, c=c: c.setChecked(bool(v)))
+            if p.get("series_pre_darks") is not None:
+                self.cb_pre.setChecked(bool(p["series_pre_darks"]))
             if old_acquisition_defaults(last.get("app", ""), p):      # old defaults, not a choice: the new ones apply from here on
                 self.burst_every.setValue(15); self.burst_off.setValue(7); self.burst_s.setValue(60); self.dark_s.setValue(30); self.burst_min.setValue(0)
                 if float(p.get("backoff_min_ms", 0)) >= float(p.get("int_ms", 0)):    # a back-off with nowhere to go does nothing
@@ -1314,9 +1374,33 @@ class Window(Q.QMainWindow):
         self.tabs.addTab(self.log_box, "Log")
 
     # =================================================================== state & controls
+    def _reset_day_display(self):
+        self.slots.clear(); self.spectra.clear(); self.spec_stride = 1; self._slot_count = 0
+        self.darks = {}; self._update_mask()
+        self.n_bursts = 0; self._next_burst = ""; self._scrub_t = None; self._wf_shown = None
+        for metric in self.m.values():
+            metric.setText("–")
+        self.range_info.clear()
+        if self.wf_cbar is not None:
+            self.wf_cbar.remove()
+            self.wf_cbar = None
+        if self._ts_twin is not None:
+            self._ts_twin.remove()
+            self._ts_twin = None
+        for canvas in (self.c_ts, self.c_wf):
+            for axis in canvas.ax:
+                axis.cla()
+                style_ax(axis)
+            canvas.draw_idle()
+        self._draw_recent()
+
     def _set_state(self, s, detail=""):
         prev = self.state
         self.state = s
+        self._prompt_detail = detail
+        if prev != s:
+            self._dark_prompt_timer.stop()
+            self.dark_prompt.hide()
         col, txt = STATE.get(s, (TEXT3, s.title()))
         self.state_lbl.setText(f"<span style='color:{col}; font-size:13pt'>●</span>&nbsp;&nbsp;{txt}")
         run_active = s in RUN_STATES or self.link is not None
@@ -1329,16 +1413,23 @@ class Window(Q.QMainWindow):
         self.btn_apply.setEnabled(s in ("IDLE", "PREVIEW"))
         self.btn_dark.setEnabled(s in ("IDLE", "PREVIEW") and self.link is None)
         self.btn_start.setEnabled(s in ("IDLE", "PREVIEW") and self.link is None)
-        self.btn_stop.setEnabled(self.link is not None and s in ("STANDBY", "RECORDING", "BURST", "AWAIT_UNCOVER"))
+        self.btn_stop.setEnabled(self.link is not None and s in ("STANDBY", "RECORDING", "BURST", "AWAIT_UNCOVER", "POST_RUN"))
+        self.btn_run_dark.setVisible(self.link is not None and (
+            s == "POST_RUN" or (s in ("STANDBY", "RECORDING", "BURST") and self._supports_dark_pause())))
+        self.btn_run_dark.setText("Background options…" if s == "POST_RUN" else "Take covered dark…")
         if s != "PREVIEW" and self._repeat_save is not None:
             self._stop_repeat_save("Live preview stopped")
         self.btn_repeat_spec.setEnabled(s == "PREVIEW" and self.link is None)
         self.a_open_run.setEnabled(self.run_dir is not None)
+        self.a_late_dark.setEnabled(s in ("IDLE", "PREVIEW", "STANDBY", "RECORDING", "BURST", "POST_RUN")
+                                    and self._expect_attach is None and (self.link is None or self._supports_dark_pause()))
         # GammaKeeper behaviour: the setup panel steps aside while a run is being watched
         if s in RUN_STATES and prev not in RUN_STATES and self.link is not None:
             self._set_setup_visible(False, remember=False)
         if detail:
             self.statusBar().showMessage(detail)
+        if s != prev and (s in ("AWAIT_COVER", "AWAIT_UNCOVER") or (s == "POST_RUN" and not self._post_deferred)):
+            self._when_started(self._queue_dark_prompt)
 
     def _refresh_devices(self):
         if self._spectrometer_live_open():
@@ -1619,10 +1710,10 @@ class Window(Q.QMainWindow):
             out.append(("warn" if abs(off) > clock.WARN_OFFSET_S else "ok", f"Clock offset {off:+.2f} s"))
         else:
             out.append(("warn", "Clock not checked (no network?)"))
-        need, free = e.get("data_bytes_expected", 0) / 1e9, e["disk_free_gb"]
+        need, free = plan.run_days * e.get("data_bytes_expected", 0) / 1e9, e["disk_free_gb"]
         if free == free:                     # not NaN
             out.append(("bad" if need > free else "warn" if need > 0.5 * free else "ok",
-                        f"Disk: about {need:.2f} GB needed, {free:.0f} GB free"))
+                        f"Disk: about {need:.2f} GB for {plan.run_days} day(s) at the first day's rate, {free:.0f} GB free"))
         else:
             out.append(("bad", f"Disk: the drive for {plan.out_dir} was not found. Is it connected?"))
         last, same = self._last_runs(plan.label)
@@ -1645,6 +1736,26 @@ class Window(Q.QMainWindow):
         lat, lon = self.lat.value(), self.lon.value(); bad = site_problem(lat, lon)
         self.site_lbl.setText(site_text(lat, lon) + (f"\n{bad}" if bad else ""))
         self.site_lbl.setStyleSheet(f"color: {ORANGE}" if bad else "")
+
+    def _add_late_dark(self):
+        from .late_dark import capture_plan
+
+        folder = Q.QFileDialog.getExistingDirectory(self, "Choose the finished run for this covered dark",
+                                                    self.run_dir or self.out_edit.text())
+        if not folder:
+            return
+        try:
+            capture_plan(folder, self.info, self.wl_dev)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            Q.QMessageBox.warning(self, APP_NAME, f"Cannot collect a covered dark for this folder.\n\n{exc}")
+            return
+        if self.link is not None:
+            self._cmd("pause_dark", folder)
+        elif self._ask("Covered dark for a finished run",
+                       f"Cover the input of {self.info.get('serial', 'the spectrometer')}.\n\n"
+                       f"Record a separate covered-dark file in {folder} using that run's integration times?",
+                       "Input is covered — record", "Cancel"):
+            self.engine.send("late_dark", folder)
 
     def _live_dark(self):
         hot_ms = max(self.max_spin.value(), self.int_spin.value())
@@ -1669,11 +1780,14 @@ class Window(Q.QMainWindow):
             ladder = list(DEFAULT_LADDER_MS)
         return RunPlan(label=self.label_edit.text().strip() or "run", notes=self.notes_edit.text(), geometry=self.geom_edit.text(),
                        out_dir=out_dir, out_dir_location=location, start_now=self.start_mode.currentIndex() == 0,
+                       run_days=self.run_days.value(), auto_background=self.cb_post.isChecked() and self.cb_background.isChecked(),
+                       early_sky_background=self.cb_sky_background.isEnabled() and self.cb_sky_background.isChecked(),
                        start_event=self.start_event.currentText() if self.start_mode.currentIndex() == 2 else "",
                        start_offset_min=self.start_off.value(),
                        stop_event=self.stop_event.currentText() if self.stop_mode.currentIndex() == 1 else "",
                        stop_offset_min=self.stop_off.value(),
-                       start_local=self.start_edit.dateTime().toPython().replace(tzinfo=LOCAL_TZ).isoformat(),
+                       start_local=(self.start_edit.dateTime().toPython().replace(tzinfo=LOCAL_TZ).isoformat()
+                                    if self.start_mode.currentIndex() == 1 else ""),
                        stop_local=self.stop_edit.dateTime().toPython().replace(tzinfo=LOCAL_TZ).isoformat(),
                        slot_s=self.slot_spin.value(), auto_exposure=self.run_exp.currentIndex() == 1, int_ms=self.run_int.value(),
                        long_dark_ms=self.long_dark.value(), backoff_step_ms=self.backoff_step.value(), backoff_min_ms=self.backoff_min.value(),
@@ -1716,6 +1830,13 @@ class Window(Q.QMainWindow):
         e = estimates(plan, len(self.wl_dev) if self.wl_dev is not None else 2068, int(self.info.get("min_int_us_used", 8000)), int(self.info.get("max_int_us", 6e7)))
         if e["stop"] <= max(e["start"], dt.datetime.now(LOCAL_TZ)):
             Q.QMessageBox.warning(self, APP_NAME, "The stop time must be in the future and after the start time."); return
+        if plan.run_days > 1:
+            try:
+                following_day(plan, e["start"], e["stop"])
+            except ValueError as ex:
+                Q.QMessageBox.warning(self, APP_NAME, str(ex))
+                return
+            plan.label = first_day_label(plan.label)
         self.tabs.setCurrentIndex(3)
         txt = (f"Label: {plan.label}\nStart: {'now (after pre-run darks)' if plan.start_now else e['start'].strftime('%Y-%m-%d %H:%M:%S')}"
                f"{'  (' + plan.start_event + f' {plan.start_offset_min:+g} min)' if plan.start_event and not plan.start_now else ''}\n"
@@ -1724,7 +1845,14 @@ class Window(Q.QMainWindow):
                + ("Every frame saved\n" if plan.save_all_frames else f"Bursts: {len(e['bursts'])} × {plan.burst_s:g} s at {e['burst_int_ms']:g} ms\n") +
                f"Exposure: {'automatic, ' + ', '.join(f'{x:g}' for x in e['ladder_ms']) + ' ms' if plan.auto_exposure else 'fixed at ' + format(plan.int_ms, 'g') + ' ms' + _backoff_txt(plan)}\n"
                f"Dark sets: {'pre ' if plan.pre_darks else ''}{'post' if plan.post_darks else ''} · ~{e['dark_session_s']:.0f} s each at {', '.join(f'{x:g}' for x in e['dark_ladder_ms'])} ms\n"
-               f"Estimated data: about {e['data_gb_expected']:.2f} GB (free {e['disk_free_gb']:.0f} GB)")
+               f"Estimated data for this day: about {e['data_gb_expected']:.2f} GB (free {e['disk_free_gb']:.0f} GB)")
+        if plan.run_days > 1:
+            txt += (f"\n{plan.run_days} consecutive local dates, one folder per day. "
+                    f"Next label: {next_label(plan.label)}.")
+        if plan.early_sky_background:
+            txt += "\nThe sky-facing USB650 may take an open-port background once the low-light check passes after recording."
+        elif plan.auto_background:
+            txt += "\nIf you defer the post-run dark, the recorder can try an open-port background near midnight."
         checks = self._preflight(plan, e)
         sym = {"ok": "✔", "warn": "⚠", "bad": "✖"}
         txt += "\n\nPre-flight checks\n" + "\n".join(f"{sym[lv]}  {t}" for lv, t in checks)
@@ -1786,33 +1914,100 @@ class Window(Q.QMainWindow):
             self.engine.send(name, *args)
 
     def _stop_run(self):
-        if self._ask("Stop run", "Stop the run now? Recording ends after the current slot; you will then be asked for the post-run dark set.", "Stop run", "Keep running"):
+        msg = "Stop this run now?"
+        if (self.run_plan or {}).get("run_days", 1) > 1:
+            msg += " This also cancels the remaining scheduled days."
+        if self._ask("Stop run", msg, "Stop run", "Keep running"):
             self._cmd("stop")
 
-    def _ask_uncover(self):
-        if not self._started:
-            self._when_started(self._ask_uncover)
+    def _supports_dark_pause(self):
+        # A window can attach to a recorder already running the older, single-day software.
+        return self.run_plan is None or "run_days" in self.run_plan
+
+    def _request_run_dark(self):
+        if self.state == "POST_RUN":
+            self._show_dark_prompt()
+        elif self.state in ("STANDBY", "RECORDING", "BURST") and self._supports_dark_pause():
+            self.statusBar().showMessage("Pause requested. Leave the port open until the recorder asks you to cover it.")
+            self._cmd("pause_dark")
+
+    def _queue_dark_prompt(self):
+        # A completed capture can cross several states in one recorder event batch.
+        self._dark_prompt_timer.start(0)
+
+    def _defer_run_dark(self):
+        if self.state == "POST_RUN":
+            self._post_deferred = True
+            self.dark_prompt.hide()
+
+    def _show_dark_prompt(self):
+        """Nonmodal instructions. Only AWAIT_COVER authorizes covering an autonomous recorder."""
+        state = self.state
+        if state == "POST_RUN":
+            if self._supports_dark_pause():
+                text = "Recording has finished. Take a covered dark for this day?"
+                if (self.run_plan or {}).get("early_sky_background"):
+                    text += " The sky-facing USB650 is checking for low light."
+                elif (self.run_plan or {}).get("auto_background"):
+                    text += " Choose Later to allow the low-light check near local midnight."
+                confirm = "Take covered dark…"
+            else:
+                text = "Recording has finished. Cover the input completely, then record the post-run dark set."
+                confirm = "Record covered dark"
+        elif state == "AWAIT_COVER":
+            text = "Recorder paused. Cover the input completely and keep it covered during acquisition."
+            if self._prompt_detail:
+                text += "\n" + self._prompt_detail
+            confirm = "Port covered — record"
+        elif state == "AWAIT_UNCOVER":
+            text = "Remove the cover without moving the fiber or diffuser, then confirm to continue."
+            confirm = "Port uncovered — continue"
+        else:
             return
-        if self.state != "AWAIT_UNCOVER" or self._dialog:
-            return
-        self._ask("Uncover the input", "Pre-run dark set recorded.\n\nRemove the cover WITHOUT moving the fiber/diffuser, then press Continue.\n"
-                  "Recording begins at the scheduled start time.", "Continue", None)
-        if self.state == "AWAIT_UNCOVER":
+        self.dark_prompt_text.setText(text)
+        self.btn_dark_confirm.setText(confirm)
+        self.btn_dark_later.setVisible(state == "POST_RUN")
+        self.btn_dark_skip.setVisible(state != "AWAIT_UNCOVER")
+        self.btn_dark_skip.setText("Skip this background" if state == "POST_RUN" else "Port uncovered — cancel")
+        self.dark_prompt.show()
+        if self.auto_confirm:
+            self._confirm_run_dark()
+
+    def _confirm_run_dark(self):
+        if self.state == "POST_RUN":
+            self._cmd("pause_dark" if self._supports_dark_pause() else "post_dark")
+        elif self.state == "AWAIT_COVER":
+            self._cmd("collect_dark")
+        elif self.state == "AWAIT_UNCOVER":
             self._cmd("continue")
 
-    def _ask_post_dark(self):
-        if not self._started:
-            self._when_started(self._ask_post_dark)
-            return
-        if self.state != "POST_RUN" or self._dialog:
-            return
-        if self._ask("Post-run dark set", "Recording has finished.\n\nCover the input completely, then press Record to take the post-run dark set "
-                     "over all integration times (the input must stay covered until it finishes).", "Record dark set", "Skip the post-run darks"):
-            self._cmd("post_dark")
+    def _skip_run_dark(self):
+        if self.state == "AWAIT_COVER":
+            self._cmd("cancel_dark")
         elif self.state == "POST_RUN":
             self._cmd("finish")
 
     # =================================================================== events
+    def _read_background_notices(self):
+        for path in sorted((app_home() / "logs").glob("background_*.json")):
+            notice = read_json(path)
+            if isinstance(notice, dict):
+                self._report_background(notice, path.stem.removeprefix("background_"))
+
+    def _report_background(self, notice, fallback_serial=""):
+        text = notice.get("text")
+        if not text:
+            return
+        serial = str(notice.get("serial") or fallback_serial or self.info.get("serial", ""))
+        stamp = notice.get("acquired_local")
+        if stamp and serial:
+            key = "background_seen/" + serial
+            if self.settings.value(key) == stamp:
+                return
+            self.settings.setValue(key, stamp)
+        self._log(text)
+        self.statusBar().showMessage(text, 60000)
+
     def _poll(self):
         for src in (self.engine, self.link):
             if src is None:
@@ -1853,12 +2048,14 @@ class Window(Q.QMainWindow):
                     self.engine.send("preview", True, False, self.int_spin.value())
                 elif self._auto_live and e["state"] == "DISCONNECTED":
                     self._auto_failed = self._auto_live; self._auto_live = False
-                if e["state"] == "AWAIT_UNCOVER":
-                    QtCore.QTimer.singleShot(50, self._ask_uncover)
                 if e["state"] not in ("DARK", "LAMP"):
                     self.progress.setVisible(False)
-            elif t == "need_post_dark":
-                QtCore.QTimer.singleShot(50, self._ask_post_dark)
+            elif t == "background_notification":
+                self._report_background(e)
+            elif t == "background_missed":
+                notice = f"{Path(e['dir']).name}: no qualifying night background. A covered dark can be added later."
+                self._log(notice)
+                self.statusBar().showMessage(notice, 60000)
             elif t == "device":
                 if self.info.get("serial") != e["info"].get("serial") or not np.array_equal(self.wl_dev, e["wavelengths"]):
                     self.latest = self.latest_int = self.latest_t = None
@@ -1866,6 +2063,7 @@ class Window(Q.QMainWindow):
                     self._scan_new = False
                     self._edge_layout = None
                 self.info = e["info"]; self.wl_dev = np.asarray(e["wavelengths"]); self.axis = self.wl_dev.copy(); self.valid = np.ones(len(self.axis), bool)
+                self._sky_background_option()
                 self.hot = None   # the engine follows with this spectrometer's saved list, if it has one
                 i = self.info
                 onoff = lambda v: "on" if v else ("off" if v is False else "not supported")
@@ -1900,11 +2098,19 @@ class Window(Q.QMainWindow):
             elif t == "run":
                 if self.viewing is not None:
                     self._close_recorded_run()
+                if self.run_dir != e["dir"]:
+                    self._post_deferred = False
+                if self.run_dir and self.run_dir != e["dir"]:
+                    self._reset_day_display()
                 self.run_dir = e["dir"]; self.run_lbl.setText(Path(e["dir"]).name); self.run_lbl.setToolTip(e["dir"]); self.m["darks"].setText("0")
                 self.a_open_run.setEnabled(True)
                 self.run_times = (dt.datetime.fromisoformat(e["t_start"]), dt.datetime.fromisoformat(e["t_stop"]))
                 self.run_plan = dict(e["plan"])  # snapshot of the plan the engine is executing; form edits no longer apply
                 self._update_schedule()
+            elif t == "day_closed":
+                self._log(f"Day completed: {e['dir']}")
+                if self.cb_weather.isChecked():
+                    self._fetch_weather([e["dir"]])
             elif t == "run_closed":
                 self._log(f"run closed: {e['dir']} rows {e['rows']}"); self._closed_run = True
                 self._set_setup_visible(self.settings.value("setup_visible", True, type=bool), remember=False)
@@ -1917,6 +2123,11 @@ class Window(Q.QMainWindow):
                 if e["kind"] == "lamp":
                     self.cal_result = None; self._cal_y = None; self._cal_saved = False
                 self._draw_cal(); self._cal_steps()
+            elif t == "late_dark_saved":
+                self._log(f"Covered dark saved in {e['file']}")
+                self.statusBar().showMessage(f"Covered dark saved in {e['dir']}", 15000)
+                if self.viewing and self._load is None and Path(self.viewing["dir"]) == Path(e["dir"]):
+                    self._start_load(e["dir"])
             elif t == "dark_set_done":
                 self.cal_darks.update({int(k): np.asarray(v) for k, v in e["darks"].items()}); self._cal_steps()
             elif t == "int":
@@ -1968,10 +2179,8 @@ class Window(Q.QMainWindow):
                 self._log(line)
             self._log("---- live ----")
         self._set_state(snap.get("state", "DISCONNECTED"), snap.get("detail", ""))
-        if snap.get("state") == "AWAIT_UNCOVER":
-            QtCore.QTimer.singleShot(50, self._ask_uncover)
-        elif snap.get("state") == "POST_RUN":
-            QtCore.QTimer.singleShot(50, self._ask_post_dark)
+        if snap.get("background_notification"):
+            self._handle(dict(snap["background_notification"], type="background_notification"))
         self._dirty_ts = True; self._draw_live(force=True) if self.latest is not None else None
 
     def _on_detached(self):
@@ -2683,14 +2892,15 @@ class Window(Q.QMainWindow):
         if plan.stop_event:
             stop_txt += f"<br><span style='color:{TEXT2}'>{plan.stop_event}, {plan.stop_offset_min:+g} min</span>"
         bursts = ", ".join(f"{b:%H:%M}" for b in e["bursts"])
-        rows = [("Start", start_txt), ("Stop", stop_txt), ("Duration", f"{e['duration_h']:.2f} h, {e['slots']:,} slots of {plan.slot_s:g} s"),
+        rows = [("Schedule", f"Day {plan.day_index} of {plan.run_days}"), ("Start", start_txt), ("Stop", stop_txt),
+                ("Duration", f"{e['duration_h']:.2f} h, {e['slots']:,} slots of {plan.slot_s:g} s"),
                 ("Exposure", f"Automatic, {', '.join(f'{x:g}' for x in e['ladder_ms'])} ms, starting at {plan.int_ms:g} ms"
                              if plan.auto_exposure else f"Fixed at {plan.int_ms:g} ms" + _backoff_txt(plan)),
                 ("Dark times", f"{', '.join(f'{x:g}' for x in e['dark_ladder_ms'])} ms"),
                 ("Dark sets", f"{' and '.join(x for x, on in (('before', plan.pre_darks), ('after', plan.post_darks)) if on) or 'none'}, "
                               f"about {e['dark_session_s']:.0f} s each ({e['dark_scans_total']:,} scans)"),
                 ("Bursts", f"{len(e['bursts'])} of {plan.burst_s:g} s at {e['burst_int_ms']:g} ms" + (f": {bursts}" if bursts else "")),
-                ("Data", f"About {e['data_gb_expected']:.2f} GB; {e['disk_free_gb']:.0f} GB free"),
+                ("Data for this day", f"About {e['data_gb_expected']:.2f} GB; {e['disk_free_gb']:.0f} GB free"),
                 ("Site", site_text(plan.site_lat, plan.site_lon) + (
                     f"<br><span style='color:{ORANGE}'>{site_problem(plan.site_lat, plan.site_lon)} "
                     f"Set it under Show advanced settings.</span>" if site_problem(plan.site_lat, plan.site_lon) else ""))]
@@ -2701,8 +2911,8 @@ class Window(Q.QMainWindow):
                 + "<table cellspacing=0>" + "".join(f"<tr><td {td}>{k}</td><td style='padding:3px 0'>{v}</td></tr>" for k, v in rows) + "</table>"
                 + f"<p style='margin-top:14px'><b>Sun events, {t0:%a %d %b %Y}</b></p><table cellspacing=0>"
                 + "".join(f"<tr><td {td}>{k}</td><td style='padding:3px 0'>{v}</td></tr>" for k, v in sun) + "</table>"
-                + f"<p style='color:{TEXT2}; margin-top:14px'>Darks cannot be taken during a run, so the sets before and after cover "
-                  "every integration time the run may use.</p></div>")
+                + f"<p style='color:{TEXT2}; margin-top:14px'>Choose Take covered dark during recording to pause and collect a "
+                  "dark at each planned integration time.</p></div>")
         self.sch_text.setHtml(html)
 
     # =================================================================== calibration
@@ -2826,6 +3036,10 @@ class Window(Q.QMainWindow):
 
     # =================================================================== close
     def closeEvent(self, ev):
+        if self.link is None and self.engine.state == "DARK":
+            self.statusBar().showMessage("The spectrometer is collecting a dark set. Close the window after it finishes.")
+            ev.ignore()
+            return
         if self.link is not None or self._expect_attach is not None:
             if not self.auto_confirm:
                 Q.QMessageBox.information(self, APP_NAME, "Closing this window does not stop the run.\n\nThe background recorder keeps "

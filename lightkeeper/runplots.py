@@ -185,11 +185,11 @@ def _write_qc_figure(folder, intervals, spectral_segments, acquisition_segments,
     return _save_png(folder, "run_qc_overview.png", image)
 
 
-def export_run_figures(run_dir, meta, *, output_dir=None):
+def export_run_figures(run_dir, meta, *, output_dir=None, files=None):
     """Export display-resolution images. HDF5 inputs are opened read-only."""
     run_dir = Path(run_dir)
     folder = Path(output_dir) if output_dir is not None else run_dir
-    files = sorted(run_dir.glob("spectra_*.h5"))
+    files = sorted(run_dir.glob("spectra_*.h5")) if files is None else files
     rows = _slot_rows(files)
     if rows is None:
         return {}

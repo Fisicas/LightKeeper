@@ -192,7 +192,7 @@ def register_open_run(run_dir: Path, serial: str, *, recovery: dict | None = Non
         earlier = read_json(old)
         if isinstance(earlier, dict) and earlier.get("serial") == serial:
             previous = resolve_path(earlier.get("run_location", earlier.get("run_dir")))
-            if previous is not None and location_key(previous) == location_key(run_dir):
+            if previous is not None and location_key(current_series_day(previous)[0]) == location_key(run_dir):
                 old.unlink(missing_ok=True)
     _remove_legacy_run(run_dir)
     return registration
@@ -203,6 +203,30 @@ def unregister_open_run(run_dir: Path, *, registration: Path | None = None) -> N
     marker = registration if registration is not None else _run_registry_file(remember_path(run_dir))
     marker.unlink(missing_ok=True)
     _remove_legacy_run(run_dir)
+
+
+def current_series_day(folder: Path) -> tuple[Path, dict | None]:
+    """Follow a closed day's journal only to the matching successor in the same series."""
+    folder = Path(folder)
+    state = read_json(folder / "run_state.json")
+    while isinstance(state, dict) and state.get("status") == "closed" and state.get("series_id"):
+        name = state.get("next_day_dir")
+        if not isinstance(name, str) or not name or Path(name).name != name or name in (".", ".."):
+            break
+        child = folder.parent / name
+        following = read_json(child / "run_state.json")
+        if not isinstance(following, dict):
+            break
+        planned = state.get("next_day_plan")
+        expected = planned.get("day_index") if isinstance(planned, dict) else None
+        day, total = state.get("day_index"), state.get("run_days")
+        if (following.get("series_id") != state["series_id"] or following.get("previous_day") != folder.name
+                or not state.get("serial") or following.get("serial") != state["serial"]
+                or not isinstance(expected, int) or following.get("day_index") != expected
+                or not isinstance(day, int) or not isinstance(total, int) or not 1 <= day < expected <= total):
+            break
+        folder, state = child, following
+    return folder, state
 
 
 def open_runs(*, include_unavailable: bool = False) -> list[dict]:
@@ -219,7 +243,7 @@ def open_runs(*, include_unavailable: bool = False) -> list[dict]:
                 r["state"] = None
                 out[f.stem] = r
             continue
-        st = read_json(path / "run_state.json")
+        path, st = current_series_day(path)
         if not isinstance(st, dict) or st.get("status") not in ("open", "interrupted"):
             continue
         if r.get("serial") and st.get("serial") and str(r["serial"]) != str(st["serial"]):
@@ -308,6 +332,16 @@ def windows_boot_id() -> str | None:
     return f"{number}:{stamp}" if number and stamp else None
 
 
+def recovery_deadline(state: dict) -> dt.datetime:
+    return dt.datetime.fromisoformat(state.get("recovery_until_local") or state["planned_stop_local"]).astimezone()
+
+
+def restart_phase_ok(state: dict) -> bool:
+    return (state.get("phase") in WATCHDOG_RESTART_PHASES or
+            bool(state.get("recovery_until_local") and state.get("phase") in
+                 ("POST_RUN", "ROLLOVER", "DARK", "AWAIT_COVER", "AWAIT_UNCOVER")))
+
+
 def _watchdog_reason(r: dict, now: dt.datetime, boot_time: float | None, boot_id: str | None = None) -> str | None:
     """Return the recovery reason, or a pending reason while the data volume is offline."""
     state = r["state"]
@@ -315,10 +349,9 @@ def _watchdog_reason(r: dict, now: dt.datetime, boot_time: float | None, boot_id
     run_dir = Path(r["run_dir"])
     if state is not None and (state.get("status") != "open" or (run_dir / "watchdog_off.json").exists()):
         return None
-    stop_local = (state or recovery).get("planned_stop_local")
     try:
-        stop = dt.datetime.fromisoformat(stop_local).astimezone()
-    except (TypeError, ValueError):
+        stop = recovery_deadline(state or recovery)
+    except (KeyError, TypeError, ValueError):
         return None
     if now > stop + dt.timedelta(hours=WATCHDOG_GRACE_H):
         return None
@@ -339,7 +372,7 @@ def _watchdog_reason(r: dict, now: dt.datetime, boot_time: float | None, boot_id
             except (KeyError, TypeError, ValueError):
                 return None
     if after_restart:
-        if now >= stop or (state is not None and state.get("phase") not in WATCHDOG_RESTART_PHASES):
+        if now >= stop or (state is not None and not restart_phase_ok(state)):
             return None
         allow = recovery.get("auto_resume_logon")
         if allow is None and state is not None:

@@ -36,7 +36,7 @@ from .engine import Engine
 from .icons import state_icon
 from .link import RUN_COMMANDS
 from .procs import (EXIT_DONE, EXIT_INTERRUPTED, EXIT_NO_DEVICE, EXIT_REFUSED, app_home, entry_args, pid_alive, read_json,
-                    register_open_run, remove_legacy_logon_entries, session_path, set_watchdog_task, spawn_detached,
+                    recovery_deadline, register_open_run, remove_legacy_logon_entries, session_path, set_watchdog_task, spawn_detached,
                     sync_watchdog, unregister_open_run, windows_boot_id, windows_boot_time, write_json_atomic)
 from .schedule import RunPlan
 from .storage import LOCAL_TZ
@@ -45,7 +45,8 @@ HISTORY_RECENT = 900          # slot events kept in full for a window that attac
 POST_DARK_REMIND_S = 900     # repeat the post-run dark reminder every 15 min until the darks are taken or skipped
 HISTORY_SPARSE = 2400         # older slots kept every N-th (N doubles as needed) so a late window still sees the day
 LABELS = {"RECORDING": "recording", "BURST": "fast burst", "STANDBY": "armed, waiting for the start time",
-          "DARK": "dark set (input covered)", "AWAIT_UNCOVER": "waiting: uncover the input, then Continue",
+          "DARK": "acquiring background", "AWAIT_COVER": "paused for a covered dark",
+          "AWAIT_UNCOVER": "waiting: uncover the input, then Continue",
           "POST_RUN": "recording finished: post-run darks needed", "WAITING_DEVICE": "waiting for the spectrometer",
           "PREVIEW": "closing", "IDLE": "connected", "DISCONNECTED": "starting"}
 
@@ -186,6 +187,9 @@ class Recorder(QtCore.QObject):
         self.exit_code = None
         self.plan = None; self.run_dir = Path(args.resume) if args.resume else None
         self._registration = None
+        self._previous_registrations = {}
+        self.background_notification = None
+        self._background_notified_at = 0.0
         self._recovery_stop = None
         if args.resume:
             meta = read_json(self.run_dir / "run_metadata.json") or {}
@@ -194,7 +198,7 @@ class Recorder(QtCore.QObject):
             self.serial = args.serial or st.get("serial") or meta.get("device", {}).get("serial", "")
             self.run_status = st.get("status")
             if args.resume_source == "windows_restart":
-                self._recovery_stop = dt.datetime.fromisoformat(st["planned_stop_local"])
+                self._recovery_stop = recovery_deadline(st)
         else:
             self.plan = RunPlan.from_dict(read_json(Path(args.plan)) or {})
             self.serial = args.serial
@@ -245,9 +249,10 @@ class Recorder(QtCore.QObject):
         m.addSeparator()
         self.a_continue = m.addAction("Continue (input uncovered)", lambda: self._confirm_cmd(
             "continue", "Uncover the input", "Remove the cover WITHOUT moving the fiber/diffuser, then press Continue.", "Continue"))
-        self.a_post = m.addAction("Record post-run darks…", lambda: self._confirm_cmd(
-            "post_dark", "Post-run dark set", "Cover the input completely, then press Record. Keep it covered until the tray icon "
-            "shows the run is closed.", "Input is covered - record"))
+        self.a_pause_dark = m.addAction("Pause for a covered dark…", lambda: self._command("pause_dark", ()))
+        self.a_post = m.addAction("Record post-run darks…", lambda: self._command("pause_dark", ()))
+        self.a_record_dark = m.addAction("Input is covered — record dark", lambda: self._command("collect_dark", ()))
+        self.a_cancel_dark = m.addAction("Input is uncovered — cancel dark", lambda: self._command("cancel_dark", ()))
         self.a_skip = m.addAction("Skip post-run darks…", lambda: self._confirm_cmd(
             "finish", "Skip post-run darks", "Close the run WITHOUT a post-run dark set?", "Close without darks"))
         m.addSeparator()
@@ -270,11 +275,12 @@ class Recorder(QtCore.QObject):
             self._note("Could not open the window", repr(e), "warning")
 
     def _confirm_cmd(self, cmd, title, text, ok):
+        original = (self.state, self.run_dir)
         box = Q.QMessageBox(Q.QMessageBox.Icon.Question, f"{APP_NAME} · {title}", text)
         b = box.addButton(ok, Q.QMessageBox.ButtonRole.AcceptRole); box.addButton("Cancel", Q.QMessageBox.ButtonRole.RejectRole)
         box.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
         box.exec()
-        if box.clickedButton() is b:
+        if box.clickedButton() is b and original == (self.state, self.run_dir):
             self._command(cmd, ())
 
     def _note(self, title, text, level="info", force=False):
@@ -305,9 +311,12 @@ class Recorder(QtCore.QObject):
         have_run = self.run is not None
         self.a_folder.setEnabled(self.run_dir is not None)
         self.a_continue.setVisible(s == "AWAIT_UNCOVER")
+        self.a_pause_dark.setVisible(s in ("RECORDING", "BURST", "STANDBY"))
+        self.a_record_dark.setVisible(s == "AWAIT_COVER")
+        self.a_cancel_dark.setVisible(s == "AWAIT_COVER")
         self.a_post.setVisible(s == "POST_RUN"); self.a_skip.setVisible(s == "POST_RUN")
         self.a_stop.setEnabled(s in ("STANDBY", "RECORDING", "BURST", "AWAIT_UNCOVER"))
-        self.a_int.setEnabled(have_run and s in ("STANDBY", "RECORDING", "BURST", "AWAIT_UNCOVER", "POST_RUN"))
+        self.a_int.setEnabled(have_run and s in ("STANDBY", "RECORDING", "BURST", "AWAIT_COVER", "AWAIT_UNCOVER", "POST_RUN"))
 
     # ---------------------------------------------------------------- commands from windows / tray
     def _command(self, name, args):
@@ -333,10 +342,11 @@ class Recorder(QtCore.QObject):
         if self.state in ("RECORDING", "BURST", "STANDBY"):
             self._refresh_tray()
         since = getattr(self, "_post_since", None)
-        if self.state == "POST_RUN" and since and time.time() - self._post_last >= POST_DARK_REMIND_S:
+        if (self.state == "POST_RUN" and since and not self.plan.auto_background
+                and time.time() - self._post_last >= POST_DARK_REMIND_S):
             self._post_last = time.time()
-            self._note("Post-run darks still needed", f"The run ended {(time.time() - since) / 60:.0f} min ago. Cover the input, "
-                       "then choose 'Record post-run darks…' in this icon's menu.", "warning", force=True)
+            self._note("Post-run darks still needed", f"The run ended {(time.time() - since) / 60:.0f} min ago. Choose "
+                       "'Record post-run darks…' before covering the input.", "warning", force=True)
             Q.QApplication.beep()
         elif self.state != "POST_RUN":
             self._post_since = None
@@ -346,7 +356,7 @@ class Recorder(QtCore.QObject):
         return dict(type="snapshot", pid=os.getpid(), serial=self.serial, version=VERSION, state=self.state, detail=self.detail,
                     device=self.device, run=self.run, darks=self.darks, hot=self.hot, scan=self.scan, int_us=self.int_us,
                     counters=dict(self.counters), history=list(self.sparse) + list(self.recent), sparse_stride=self.sparse_stride,
-                    logs=list(self.logs), last_slot=self.last_slot)
+                    logs=list(self.logs), last_slot=self.last_slot, background_notification=self.background_notification)
 
     def _keep_history(self, e):
         self.n_hist += 1
@@ -435,26 +445,58 @@ class Recorder(QtCore.QObject):
             if s == "RECORDING" and prev not in ("RECORDING", "BURST"):
                 self._note("Recording", f"{self.run_dir.name if self.run_dir else ''}\nRecording until "
                                         f"{dt.datetime.fromisoformat(self.run['t_stop']):%a %H:%M}." if self.run else "Recording started.")
+            if s == "AWAIT_COVER" and self.hub.n_clients == 0:
+                self._note("Ready for a covered dark", "Cover the input, then choose 'Input is covered — record dark' "
+                           "in the tray menu.", "warning", force=True)
             if s == "AWAIT_UNCOVER" and self.hub.n_clients == 0:
-                self._note("Uncover the input", "Pre-run darks done. Uncover the input without moving it, then choose "
+                self._note("Uncover the input", "Uncover the input without moving it, then choose "
                                                 "Continue in this icon's menu (or in the LightKeeper window).", "warning", force=True)
-            if s == "STANDBY" and prev != "STANDBY" and self.run:
+            if (s == "STANDBY" and prev != "STANDBY" and self.run
+                    and time.monotonic() - self._background_notified_at > 15):
                 self._note("Armed", f"Recording starts {dt.datetime.fromisoformat(self.run['t_start']):%a %H:%M:%S}. "
                                     "You can close the LightKeeper window; this icon keeps the run.")
             return True
         if t == "need_post_dark":
             self._post_since = self._post_last = time.time()
-            self._note("Run finished - post-run darks", "Cover the input, then choose 'Record post-run darks…' in this icon's menu "
-                                                         "or in the LightKeeper window.", "warning", force=True)
+            self._note("Run finished — post-run darks", "Choose 'Record post-run darks…' in this icon's menu "
+                       "or in the LightKeeper window. Cover the input when prompted.", "warning", force=True)
+            return True
+        if t == "background_notification":
+            e["serial"] = self.serial
+            self.background_notification = dict(e)
+            self._background_notified_at = time.monotonic()
+            try:
+                path = app_home() / "logs" / f"background_{session_path(self.serial).stem}.json"
+                write_json_atomic(path, e)
+            except OSError as exc:
+                self.logs.append(f"Could not save desktop notification: {exc}")
+            self._note("Night background", e["text"], "info", force=True)
+            return True
+        if t == "background_missed":
+            self._note("Covered dark requested", f"No low-light background qualified for {Path(e['dir']).name}. "
+                       "You can still add a covered dark.", "warning", force=True)
+            return True
+        if t == "day_closed":
+            day = Path(e["dir"])
+            unregister_open_run(day, registration=self._previous_registrations.pop(day, None))
             return True
         if t == "run":
+            previous_dir, previous_registration = self.run_dir, self._registration
             self.run = dict(dir=e["dir"], plan=e["plan"], ladder_us=e["ladder_us"], t_start=e["t_start"], t_stop=e["t_stop"],
                             resumed=e.get("resumed", False), segment=e.get("segment", 0))
-            self.run_dir = Path(e["dir"]); self._write_session()
-            plan = RunPlan.from_dict(e["plan"])
+            self.run_dir = Path(e["dir"])
+            self.plan = plan = RunPlan.from_dict(e["plan"])
             self._registration = register_open_run(self.run_dir, self.serial, recovery=dict(
                 auto_resume_logon=plan.auto_resume_logon, boot_id=windows_boot_id(), boot_time=windows_boot_time(),
-                planned_stop_local=e["t_stop"]))
+                planned_stop_local=e["t_stop"], recovery_until_local=e.get("recovery_until_local")))
+            self._write_session()
+            if previous_dir and previous_dir != self.run_dir:
+                self._previous_registrations[previous_dir] = previous_registration
+                self.recent.clear()
+                self.sparse.clear()
+                self.sparse_stride, self.n_hist = 1, 0
+                self.last_slot = self.scan = self.darks = self.hot = None
+                self.counters = dict(bursts=0, dark_sets=0)
             remove_legacy_logon_entries(self.run_dir)
             note = set_watchdog_task(True)
             print(note, flush=True); self.logs.append(note)
@@ -467,9 +509,10 @@ class Recorder(QtCore.QObject):
             if self.run_dir and closed:
                 unregister_open_run(self.run_dir, registration=self._registration)
             print(sync_watchdog(), flush=True)
-            self._note("Run closed" if closed else "Run interrupted",
-                       f"{self.run_dir.name if self.run_dir else ''}\n" + ("All data saved; spectrometer released." if closed else
-                                                                           "Data saved. Resume it from the LightKeeper window."))
+            if not closed or time.monotonic() - self._background_notified_at > 15:
+                self._note("Run closed" if closed else "Run interrupted",
+                           f"{self.run_dir.name if self.run_dir else ''}\n" + ("All data saved; spectrometer released." if closed else
+                                                                               "Data saved. Resume it from the LightKeeper window."))
             QtCore.QTimer.singleShot(2500, lambda: self._exit(EXIT_DONE if closed else EXIT_INTERRUPTED))
             return True
         if t == "resume_refused":

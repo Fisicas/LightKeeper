@@ -17,6 +17,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from .procs import read_json
 from .storage import local_dt
 
 USABLE_FRACTION = 0.01
@@ -71,30 +72,59 @@ def broad_metrics(rate, weights, eligible):
     return bg, frshare
 
 
+
+def _completed_sessions(folder):
+    state = read_json(folder / "run_state.json")
+    if not state or "dark_sets" not in state:
+        return None
+    return {(s["session"], s["label"]) for s in state["dark_sets"] if s.get("complete")}
+
+
+def _usable_session(key, completed):
+    # A late covered sidecar is published atomically outside the closed run's journal.
+    if key[1] == "late_covered":
+        return True
+    if completed is None:
+        return key[1] in ("pre", "post")  # support older HDF5 archives without a journal
+    return key in completed
+
+
 def _run_dark_sets(files):
     sets: dict[tuple, dict] = {}
+    files = list(files)
+    completed = _completed_sessions(Path(files[0]).parent) if files else None
     for f in files:
         with h5py.File(f, "r") as h:
             if "dark_scans" in h:
                 g = h["dark_scans"]
                 lab = [x.decode() if isinstance(x, bytes) else str(x) for x in g["label"][:]]
                 for session, label, us, y in zip(g["session"][:], lab, g["int_us"][:], g["spectrum"][:]):
-                    sets.setdefault((int(session), label), {}).setdefault(int(us), []).append(y)
+                    key = int(session), label
+                    if _usable_session(key, completed):
+                        sets.setdefault(key, {}).setdefault(int(us), []).append(y)
     return sets
 
 
 def _selected_dark_set(sets):
-    sessions = sorted(sets)
-    return next((s for s in sessions if s[1] == "pre"), sessions[-1])
+    # Keep the historical pre-dark preference. A late operator-selected covered
+    # reference supersedes the earlier choice. An uncovered session is last choice.
+    rank = {"late_covered": 4, "pre": 3, "manual": 2, "post": 2, "night": 0}
+    return max(sets, key=lambda key: (rank.get(key[1], 1), key[0]))
+
+
+def _dark_source(session, label):
+    if label == "night":
+        return f"provisional uncovered nighttime background (session {session})"
+    return f"{label.replace('_', ' ')} dark set (session {session})"
 
 
 def run_darks(files) -> tuple[dict, str]:
-    """Mean dark per integration time from the run's pre-run dark set (else its last dark set)."""
+    """Mean dark per integration time from the preferred complete reference for this run."""
     sets = _run_dark_sets(files)
     if not sets:
         return {}, "none"
     session, label = key = _selected_dark_set(sets)
-    return {u: np.mean(scans, axis=0) for u, scans in sets[key].items()}, f"{label}-run dark set (session {session})"
+    return {u: np.mean(scans, axis=0) for u, scans in sets[key].items()}, _dark_source(session, label)
 
 
 def log_display_darks(files):
@@ -103,15 +133,18 @@ def log_display_darks(files):
     if not sets:
         return {}, {}, "none"
     session, label = key = _selected_dark_set(sets)
-    post = next((sets[s] for s in sorted(sets, reverse=True) if s[1] == "post" and s[0] > session), {})
+    pre = next((sets[k] for k in sorted(sets) if k[1] == "pre"), {})
+    post = next((sets[k] for k in sorted(sets, reverse=True) if k[1] == "post"), {})
     means, floors = {}, {}
     for us, scans in sets[key].items():
         mean = means[us] = np.mean(scans, axis=0)
         floor = 5 * np.std(scans, axis=0, ddof=1) if len(scans) > 1 else np.zeros_like(mean)
-        if us in post:
-            floor = np.maximum(floor, 2 * np.abs(np.mean(post[us], axis=0) - mean))
+        if us in pre and us in post:
+            # Retain the original drift floor when a late covered sidecar supplies the subtraction.
+            drift = np.mean(post[us], axis=0) - np.mean(pre[us], axis=0)
+            floor = np.maximum(floor, 2 * np.abs(drift))
         floors[us] = floor
-    return means, floors, f"{label}-run dark set (session {session})"
+    return means, floors, _dark_source(session, label)
 
 
 def _dark_for(darks, us, n_px):
@@ -120,10 +153,10 @@ def _dark_for(darks, us, n_px):
     return darks.get(int(us), darks[min(darks, key=lambda k: abs(k - us))])
 
 
-def load_run(run_dir, valid=None, progress=None) -> dict:
+def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
     """Everything the Waterfall and Time series tabs need from a recorded run. Read-only."""
     run_dir = Path(run_dir)
-    files = sorted(run_dir.glob("spectra_*.h5"))
+    files = sorted(run_dir.glob("spectra_*.h5")) if files is None else files
     if not files:
         raise FileNotFoundError(f"no spectra_*.h5 files in {run_dir}")
     darks, dark_src = run_darks(files)
@@ -208,11 +241,12 @@ def usable_window(times, par, fraction=USABLE_FRACTION, hold_s=USABLE_HOLD_S):
     return times[int(idx[0])], times[int(idx[-1])]
 
 
-def summarize(run_dir, meta: dict) -> dict:
+def summarize(run_dir, meta: dict, *, files=None) -> dict:
     """run_summary.json: one file that answers "was this a good run?". Reads the run's own files after they are closed."""
     from .schedule import solar_elevation
     run_dir = Path(run_dir)
-    files = sorted(run_dir.glob("spectra_*.h5"))
+    files = sorted(run_dir.glob("spectra_*.h5")) if files is None else files
+    completed = _completed_sessions(run_dir)
     it, tw, nsat, temp, dk = [], [], [], [], {}
     for f in files:
         with h5py.File(f, "r") as h:
@@ -224,8 +258,9 @@ def summarize(run_dir, meta: dict) -> dict:
             if "dark_scans" in h:
                 g = h["dark_scans"]
                 lab = [x.decode() if isinstance(x, bytes) else str(x) for x in g["label"][:]]
-                for l, u, y in zip(lab, g["int_us"][:], g["spectrum"][:]):
-                    dk.setdefault(l, {}).setdefault(int(u), []).append(y)
+                for sid, l, u, y in zip(g["session"][:], lab, g["int_us"][:], g["spectrum"][:]):
+                    if _usable_session((int(sid), l), completed):
+                        dk.setdefault(l, {}).setdefault(int(u), []).append(y)
     it = np.concatenate(it) if it else np.zeros(0, int); tw = np.concatenate(tw) if tw else np.zeros(0, np.int64)
     nsat = np.concatenate(nsat) if nsat else np.zeros(0)
     loc = lambda ns: local_dt(int(ns)).isoformat(timespec="seconds")  # noqa: E731
@@ -244,7 +279,7 @@ def summarize(run_dir, meta: dict) -> dict:
         return dict(local=t.isoformat(timespec="seconds"), sun_elevation_deg=round(el, 2))
     usable, above100 = {}, {}
     if len(it):
-        v = load_run(run_dir)
+        v = load_run(run_dir, files=files)
         times = [s["t"] for s in v["slots"]]; par = np.array([s["par"] for s in v["slots"]])
         w = usable_window(times, par)
         if w:
