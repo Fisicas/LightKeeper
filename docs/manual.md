@@ -3,7 +3,7 @@
 Time-resolved spectroscopy logger for Ocean Insight spectrometers driven through the OceanDirect SDK. It is a sibling of
 [GammaKeeper](https://github.com/Fisicas/GammaKeeper): same look, same rules, with the spectra in front.
 
-LightKeeper records raw spectra on a fixed time grid, with scheduled fast bursts. Every run is bracketed by dark sets
+LightKeeper records raw spectra on a fixed time grid, with scheduled fast bursts. A run can be bracketed by covered dark sets
 over the whole integration-time ladder it can use. Wavelength calibration from emission-line lamps against bundled NIST
 ASD line lists is built in.
 
@@ -97,15 +97,16 @@ setup panel can never change a value.
      read (a cooled detector's thermistor). The Maya2000 Pro has none.
 7. At the daily stop, LightKeeper offers a covered dark over the same integration-time ladder. Choose **Take covered dark…**, wait for the paused prompt, cover the port and confirm. **Later** leaves the recorder waiting with the input open. **Skip this background** closes the day and advances a series.
 
-### Autonomous days and nighttime backgrounds
+### Autonomous days and midnight spectra
 
 Set **Schedule → Number of days** to the number of consecutive local acquisition dates, including the first. For example, a three-day `canopy` run produces dated `canopy_day_01`, `canopy_day_02` and `canopy_day_03` folders. Hourly spectra files within each folder also carry its day number. If your label already ends in a day number, the series continues from that number. A fixed schedule repeats at the local clock time. The recorder recalculates solar events for each date. **Now** uses the first day's start clock time for subsequent dates. A selected covered pre-run set is taken on the first day. Later days arm automatically. **Stop run** cancels the remaining days.
 
-With **After** and **Try a midnight background** selected, a deferred post-run dark starts low-light checks between 00:00 and 01:00 in the schedule's time zone. The recorder retries roughly every five minutes while sufficient time remains before the next acquisition. A completed manual run dark satisfies the fallback. A sky-facing USB650 also offers **Allow an earlier sky background**, which allows checks after the daily stop. Both modes require a low measured signal. If no attempt qualifies, the recorder logs the missing background and proceeds to the next scheduled day. On the final day the covered-dark prompt remains available.
+With **After** and **Collect a midnight spectrum** selected, leave the fiber connected when you defer the post-run dark. At local midnight the recorder asks **Prepare a covered detector dark for analysis?** and counts down from **600 seconds**. The recorder owns the timer even when the main window is closed. The capture window ends at 01:00 local time. The recorder reserves time for the acquisition and the next scheduled day. A completed manual run dark satisfies the overnight request.
 
-The screen uses detector counts across 400–1050 nm where the device has channels. It checks three fresh scans at the longest planned dark integration and checks frames during the candidate set. The limit is 1% of the detector's native full scale at the 99.5th percentile after a three-channel running minimum. A same-run covered reference at matching integration is used when available. Otherwise, the recorder uses a short-exposure pedestal estimate when the exposure range permits, or a raw-count check. This filter applies only to the acceptance decision. Stored spectra retain the original channel order and returned counts.
+- **For a covered detector dark**, choose **Yes — prepare covered dark**, remove the fiber and cover the spectrometer opening. Confirm the port is covered to start the scans. When prompted, reconnect the fiber and confirm the optical path is open.
+- **For a raw night spectrum**, leave the fiber connected. Choose **Save raw spectrum now** or let the countdown expire. The recorder saves the returned detector counts at the planned integration times, including any light from apartment fixtures, trees or the sky. It logs the time and reports the capture. A bright optical signal is still worth keeping. The optional USB650 **Allow an earlier sky spectrum** setting can offer this same choice after a low-light check before midnight.
 
-An accepted set is labeled `night` and retains the screening measurements, acquisition times and open-port provenance. The tray and window report the capture. Apartment light reflected from trees can contribute to the Maya2000 Pro spectrum, and the sky itself can contribute to a USB650 spectrum. A covered dark measures the detector under a different optical condition.
+For later analysis, find the file and group in `run_summary.json` under `night_spectra`. In current HDF5 files, `night_spectra/spectrum` holds individual scans in detector counts on the native `wavelength_nm_device` axis. The same row in `night_spectra/int_us` gives exposure in microseconds and `night_spectra/t_wall_ns` gives UTC time in nanoseconds. Check the corresponding session's completion and acquisition details in `run_metadata.json`. Earlier development builds wrote these rows to `dark_scans` with label `night`; the reader excludes those rows from dark subtraction as well. When a run has only open-port measurements, its count rates remain uncorrected.
 
 To take a manual set while recording, request a pause and wait for the cover prompt. LightKeeper suspends science acquisition while the port is covered. Uncover the port and confirm to resume. To add a covered dark after closure, use **More → Add covered dark to a finished run…** and choose the intended day's folder. Use the same spectrometer and correction settings. LightKeeper checks the stored wavelength axis and saves timestamped frames in a separate `spectra_late_*.h5` file at the original dark integration times. Reopening the run includes this reference. The original spectra, summary and figures retain their acquisition-time contents.
 
@@ -136,7 +137,8 @@ To take a manual set while recording, request a pause and wait for the cover pro
     `n_scans`, `mean`, `sd`, `max_raw_window`, `p995_mean_window`, `n_saturated_scans`, `overrun_ms`. Take time from `t_wall_ns`,
     never from `slot_index`: the slot grid runs on the PC's performance counter, which drifted about 20 ppm from the clock on
     one PC. From 0.3.13, `overrun_ms` is how much later than expected the next frame came.
-  - **`dark_scans`**: every dark scan, with `int_us`, `session` and `label` (`pre` or `post`).
+  - **`dark_scans`** stores covered detector scans with exposure, session and label (`pre`, `manual`, `post` or `late_covered`).
+  - **`night_spectra`** stores raw open-port scans for later analysis.
   - **`burst`**: every burst scan, with `int_us` and `burst_id`.
 - **Storage (new files from 0.3.13):** lossless, built-in HDF5 gzip, so any HDF5 reader opens them with no extra package.
   `blocks` arrays use 30-row chunks with shuffle. `burst` and `dark_scans` frames use chunks of 400 rows by 16 pixels without
@@ -330,7 +332,7 @@ as GammaKeeper's independent recorder).
   What it did is in `logs\watchdog_<date>.log`.
 - **USB fault.** After 3 and 5 failed scans the spectrometer is closed and reopened by serial number.
 - **Windows restart.** The run's watchdog checks again at **sign-in**. It resumes an armed or collecting run
-  with **Resume after a Windows restart** enabled if the scheduled stop has yet to pass. It waits for the
+  with **Resume after restart and sign-in** enabled if the recovery window is still open. It waits for the
   original data volume and spectrometer, then opens the LightKeeper window once the run is armed or collecting
   again. Windows requires a sign-in before this recovery can run. The scheduled task is removed when no run
   needs it. LightKeeper leaves no Windows Startup Apps entry.

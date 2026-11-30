@@ -76,14 +76,19 @@ def broad_metrics(rate, weights, eligible):
 def _completed_sessions(folder):
     state = read_json(folder / "run_state.json")
     if not state or "dark_sets" not in state:
+        state = read_json(folder / "run_metadata.json")
+    if not state or "dark_sets" not in state:
         return None
-    return {(s["session"], s["label"]) for s in state["dark_sets"] if s.get("complete")}
+    return {(s["session"], s["label"]) for s in state["dark_sets"]
+            if s.get("complete") and s.get("covered", True) and s.get("use_for_background", True)}
 
 
 def _usable_session(key, completed):
     # A late covered sidecar is published atomically outside the closed run's journal.
     if key[1] == "late_covered":
         return True
+    if key[1] not in ("pre", "post", "manual"):
+        return False
     if completed is None:
         return key[1] in ("pre", "post")  # support older HDF5 archives without a journal
     return key in completed
@@ -97,24 +102,27 @@ def _run_dark_sets(files):
         with h5py.File(f, "r") as h:
             if "dark_scans" in h:
                 g = h["dark_scans"]
-                lab = [x.decode() if isinstance(x, bytes) else str(x) for x in g["label"][:]]
-                for session, label, us, y in zip(g["session"][:], lab, g["int_us"][:], g["spectrum"][:]):
+                labels = g["label"].asstr()[:]
+                sessions, exposures = g["session"][:], g["int_us"][:]
+                for session, label in set(zip(sessions, labels)):
                     key = int(session), label
-                    if _usable_session(key, completed):
+                    if not _usable_session(key, completed):
+                        continue
+                    rows = np.flatnonzero((sessions == session) & (labels == label))
+                    selection = slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
+                    for us, y in zip(exposures[selection], g["spectrum"][selection]):
                         sets.setdefault(key, {}).setdefault(int(us), []).append(y)
     return sets
 
 
 def _selected_dark_set(sets):
     # Keep the historical pre-dark preference. A late operator-selected covered
-    # reference supersedes the earlier choice. An uncovered session is last choice.
-    rank = {"late_covered": 4, "pre": 3, "manual": 2, "post": 2, "night": 0}
-    return max(sets, key=lambda key: (rank.get(key[1], 1), key[0]))
+    # reference supersedes the earlier choice. Only covered sessions reach this step.
+    rank = {"late_covered": 4, "pre": 3, "manual": 2, "post": 2}
+    return max(sets, key=lambda key: (rank[key[1]], key[0]))
 
 
 def _dark_source(session, label):
-    if label == "night":
-        return f"provisional uncovered nighttime background (session {session})"
     return f"{label.replace('_', ' ')} dark set (session {session})"
 
 
@@ -246,8 +254,11 @@ def summarize(run_dir, meta: dict, *, files=None) -> dict:
     from .schedule import solar_elevation
     run_dir = Path(run_dir)
     files = sorted(run_dir.glob("spectra_*.h5")) if files is None else files
-    completed = _completed_sessions(run_dir)
-    it, tw, nsat, temp, dk = [], [], [], [], {}
+    it, tw, nsat, temp = [], [], [], []
+    dk, night = {}, []
+    for (_, label), exposures in _run_dark_sets(files).items():
+        for us, scans in exposures.items():
+            dk.setdefault(label, {}).setdefault(us, []).extend(scans)
     for f in files:
         with h5py.File(f, "r") as h:
             if "blocks" in h:
@@ -255,12 +266,17 @@ def summarize(run_dir, meta: dict, *, files=None) -> dict:
                 it.append(b["int_us"][:]); tw.append(b["t_wall_ns"][:]); nsat.append(b["n_saturated_scans"][:])
                 if "temperature_c" in b:
                     temp.append(b["temperature_c"][:])
-            if "dark_scans" in h:
-                g = h["dark_scans"]
-                lab = [x.decode() if isinstance(x, bytes) else str(x) for x in g["label"][:]]
-                for sid, l, u, y in zip(g["session"][:], lab, g["int_us"][:], g["spectrum"][:]):
-                    if _usable_session((int(sid), l), completed):
-                        dk.setdefault(l, {}).setdefault(int(u), []).append(y)
+            # Earlier versions stored open-port frames alongside detector darks.
+            for group in ("night_spectra", "dark_scans"):
+                if group not in h:
+                    continue
+                table = h[group]
+                rows = np.arange(len(table["int_us"])) if group == "night_spectra" else np.flatnonzero(
+                    table["label"].asstr()[:] == "night")
+                if rows.size:
+                    exposures, counts = np.unique(table["int_us"][:][rows], return_counts=True)
+                    night.append(dict(file=Path(f).name, group=group, label="night",
+                                      integration_ms=(exposures / 1000).tolist(), scans=counts.tolist()))
     it = np.concatenate(it) if it else np.zeros(0, int); tw = np.concatenate(tw) if tw else np.zeros(0, np.int64)
     nsat = np.concatenate(nsat) if nsat else np.zeros(0)
     loc = lambda ns: local_dt(int(ns)).isoformat(timespec="seconds")  # noqa: E731
@@ -281,15 +297,16 @@ def summarize(run_dir, meta: dict, *, files=None) -> dict:
     if len(it):
         v = load_run(run_dir, files=files)
         times = [s["t"] for s in v["slots"]]; par = np.array([s["par"] for s in v["slots"]])
+        rate_kind = "dark-corrected" if v["darks"] else "uncorrected"
         w = usable_window(times, par)
         if w:
-            usable = dict(rule=f"420-700 nm dark-corrected rate above {USABLE_FRACTION:.0%} of the run's 99th percentile "
+            usable = dict(rule=f"420-700 nm {rate_kind} rate above {USABLE_FRACTION:.0%} of the run's 99th percentile "
                                f"for {USABLE_HOLD_S / 60:g} min", first_local=with_sun(w[0])["local"],
                           first_sun_elevation_deg=with_sun(w[0])["sun_elevation_deg"], last_local=with_sun(w[1])["local"],
                           last_sun_elevation_deg=with_sun(w[1])["sun_elevation_deg"])
         a = np.flatnonzero(par > 100)
         if len(a):
-            above100 = dict(rule="420-700 nm dark-corrected rate above 100 counts/s", first=with_sun(times[a[0]]), last=with_sun(times[a[-1]]))
+            above100 = dict(rule=f"420-700 nm {rate_kind} rate above 100 counts/s", first=with_sun(times[a[0]]), last=with_sun(times[a[-1]]))
     clocks = [c["offset_s"] for c in meta.get("clock_checks", []) if c.get("ok")]
     temp = np.concatenate(temp) if temp else np.zeros(0)
     temp = temp[np.isfinite(temp)]
@@ -323,6 +340,7 @@ def summarize(run_dir, meta: dict, *, files=None) -> dict:
                     scans_per_s_max=max((b["scans_per_s"] for b in bursts), default=None)),
         dark_sets=dict(labels=sorted(dk), integration_times_ms=sorted({u / 1000 for l in dk.values() for u in l}),
                        pre_post_agreement=agree, post_darks_delay_min=meta.get("post_darks_delay_min")),
+        night_spectra=night,
         usable_light=usable, signal_above_100_counts_per_s=above100,
         clock_offset_s=dict(min=min(clocks), max=max(clocks), checks=len(clocks)) if clocks else {},
         temperature_c=dict(source=meta.get("temperature_source"), min=round(float(temp.min()), 2), max=round(float(temp.max()), 2),

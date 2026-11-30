@@ -96,6 +96,8 @@ class RunPlan:
     ladder_ms: list = dc.field(default_factory=lambda: list(DEFAULT_LADDER_MS))
     edc: bool = True
     nlc: bool = True
+    device_backend: str = ""
+    device_axis_sha256: str = ""
     store_sd: bool = True
     burst_every_min: float = 60.0    # 0 = no bursts
     burst_offset_min: float = 30.0

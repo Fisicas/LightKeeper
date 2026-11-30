@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-from pathlib import Path
+from .procs import app_home
 
 from PySide6 import QtCore, QtNetwork, QtWidgets as Q
 
@@ -71,9 +71,7 @@ def activate_legacy_window() -> bool:
 class WindowInstance(QtCore.QObject):
     def __init__(self, app):
         super().__init__(app)
-        base = os.environ.get("LIGHTKEEPER_HOME")
-        home = Path(base) if base else Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "LightKeeper"
-        home.mkdir(parents=True, exist_ok=True)
+        home = app_home()
         identity = os.path.normcase(str(home.resolve()))
         self.name = "LightKeeper-UI-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
         self.lock = QtCore.QLockFile(str(home / "window.lock"))

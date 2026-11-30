@@ -1,11 +1,102 @@
-"""Remember local Windows paths across changes in volume mount points."""
+"""Remember run locations across Windows volume and Linux filesystem mount-point changes."""
 from __future__ import annotations
 
 import ctypes
+import json
 import os
+import subprocess
+import sys
 from ctypes import wintypes
 from functools import lru_cache
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import NamedTuple
+
+
+class _LinuxMount(NamedTuple):
+    mount_id: int
+    target: Path
+    root: PurePosixPath  # Root of this mount inside the filesystem (bind mounts and subvolumes).
+    device: str
+    uuid: str
+
+
+def _linux_mounts() -> list[_LinuxMount]:
+    """Read the live mount namespace. Virtual mounts still matter when they hide a known volume."""
+    if not sys.platform.startswith("linux"):
+        return []
+    try:
+        result = subprocess.run(["findmnt", "--kernel", "--list", "--json", "--output", "ID,TARGET,SOURCE,FSROOT,UUID"],
+                                capture_output=True, check=True, timeout=3)
+        mounts = []
+        for row in json.loads(result.stdout)["filesystems"]:
+            target = Path(row["target"])
+            source = (row.get("source") or "").partition("[")[0]
+            device = os.path.realpath(source) if source.startswith("/dev/") else ""
+            root = PurePosixPath(row.get("fsroot") or ".")
+            # Ordinary root filesystem paths and virtual/network drives retain path-based behavior.
+            uuid = (row["uuid"] or "") if device and target != target.parent and root.is_absolute() else ""
+            mounts.append(_LinuxMount(int(row["id"]), target, root, device, uuid))
+        return mounts
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+def _linux_mount_id(path: Path) -> int | None:
+    """Kernel mount ID of the nearest existing parent. An overmount can hide a nested entry in findmnt."""
+    while True:
+        try:
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+        except FileNotFoundError:
+            if path == path.parent:
+                return None
+            path = path.parent
+            continue
+        try:
+            for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines():
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+            return None
+        finally:
+            os.close(fd)
+
+
+def _linux_location(path: Path, mounts: list[_LinuxMount]) -> tuple[str, PurePosixPath] | None:
+    if not mounts:
+        return None
+    try:
+        path = path.resolve()
+        mount_id = _linux_mount_id(path)
+    except (OSError, RuntimeError):
+        return None
+    mount = next((item for item in mounts if item.mount_id == mount_id), None)
+    if not mount or not mount.uuid or not path.is_relative_to(mount.target):
+        return None
+    relative = mount.root.joinpath(*path.relative_to(mount.target).parts).relative_to("/")
+    return mount.uuid, relative
+
+
+def _resolve_linux(record: dict, mounts: list[_LinuxMount]) -> Path | None:
+    value = record.get("relative_path")
+    if not isinstance(value, str):
+        return None
+    relative = PurePosixPath(value)
+    if relative.is_absolute() or ".." in relative.parts:
+        return None
+    uuid = record["filesystem_uuid"]
+    matches = [mount for mount in mounts if mount.uuid == uuid]
+    if len({mount.device for mount in matches}) != 1:  # Missing, or distinct disks with a cloned UUID.
+        return None
+    original = record.get("path")
+    if original and _linux_location(Path(original), mounts) == (uuid, relative):
+        return Path(original)
+    candidates = set()
+    fs_path = PurePosixPath("/") / relative
+    for mount in matches:
+        if fs_path.is_relative_to(mount.root):
+            path = mount.target.joinpath(*fs_path.relative_to(mount.root).parts)
+            if _linux_location(path, mounts) == (uuid, relative):
+                candidates.add(path)
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 @lru_cache(maxsize=1)
@@ -96,7 +187,7 @@ def _serial_mounts(serial: str) -> list[str]:
 
 
 def remember_path(path: str | Path) -> dict[str, str]:
-    """Store the last known path and, for local Windows storage, its volume-relative identity."""
+    """Store the last known path plus a local volume-relative identity when available."""
     if not path:
         return {"path": ""}
     absolute = Path(os.path.abspath(path))
@@ -105,6 +196,11 @@ def remember_path(path: str | Path) -> dict[str, str]:
     if location:
         guid, serial, relative = location
         record.update(volume_guid=guid, volume_serial=serial, relative_path=str(relative))
+    else:
+        linux_location = _linux_location(absolute, _linux_mounts())
+        if linux_location:
+            uuid, relative = linux_location
+            record.update(filesystem_uuid=uuid, relative_path=str(relative))
     return record
 
 
@@ -116,6 +212,8 @@ def resolve_path(record: dict | str | Path | None) -> Path | None:
         return Path(record)  # Pre-identity settings and registry records.
     if record.get("unverified_legacy_path"):
         return None
+    if record.get("filesystem_uuid"):
+        return _resolve_linux(record, _linux_mounts())
     original = record.get("path")
     guid = record.get("volume_guid") or ""
     serial = record.get("volume_serial") or ""
@@ -158,6 +256,8 @@ def resolve_path(record: dict | str | Path | None) -> Path | None:
 def location_key(record: dict | str | Path) -> str:
     """A comparison key for saved locations, independent of the current mount path."""
     if isinstance(record, dict):
+        if record.get("filesystem_uuid"):
+            return "linux:" + record["filesystem_uuid"] + "|" + record.get("relative_path", "")
         identity = record.get("volume_guid") or record.get("volume_serial")
         if identity:
             return identity + "|" + record.get("relative_path", "").casefold()

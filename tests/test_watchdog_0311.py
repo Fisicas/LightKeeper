@@ -131,7 +131,9 @@ class Rules(Base):
         self.assertEqual(a.stdout.readline().strip(), "True")
         b = subprocess.Popen([sys.executable, "-X", "utf8", "-c", code], **kw)
         self.assertEqual(b.stdout.readline().strip(), "False")
-        b.communicate(""); a.kill(); a.wait()                    # however the first one dies, the lock goes with it
+        b.communicate("")
+        a.kill()
+        a.communicate()  # Close the pipes after the lock holder dies.
         c = subprocess.Popen([sys.executable, "-X", "utf8", "-c", code], **kw)
         self.assertEqual(c.stdout.readline().strip(), "True")
         c.communicate("")
@@ -150,7 +152,7 @@ class LogonEntry(Base):
             ("LightKeeperResume_unrelated", "unrelated.exe", 1),
             ("LightKeeperResume_r1", command, 1),
         ]
-        with patch.dict(sys.modules, winreg=winreg), patch.dict(os.environ):
+        with patch.dict(sys.modules, winreg=winreg), patch.dict(os.environ), patch.object(self.procs, "IS_WIN", True):
             os.environ.pop("LIGHTKEEPER_HOME", None)
             self.procs.remove_legacy_logon_entries()
         winreg.DeleteValue.assert_called_once_with(key, "LightKeeperResume_r1")
@@ -268,6 +270,7 @@ class WindowsRestart(Base):
 
 
 class EndToEnd(Base):
+    @unittest.skipUnless(os.name == "nt", "requires Windows Task Scheduler and taskkill")
     def test_real_task_brings_back_a_killed_process_tree(self):
         from lightkeeper.schedule import RunPlan
         from lightkeeper.storage import LOCAL_TZ
@@ -293,6 +296,7 @@ class EndToEnd(Base):
             c.close(); c = None
 
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(sup.pid)], capture_output=True)
+            sup.wait(timeout=10)
             t_kill = time.time()
             time.sleep(1)
             self.assertFalse(self.procs.pid_alive(pid0), "the kill should have taken the recorder with it")

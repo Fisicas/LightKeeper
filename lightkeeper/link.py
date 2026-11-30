@@ -12,7 +12,8 @@ from multiprocessing.connection import Client
 
 from . import VERSION
 
-RUN_COMMANDS = ("continue", "stop", "post_dark", "pause_dark", "collect_dark", "cancel_dark", "finish", "interrupt")
+RUN_COMMANDS = ("continue", "stop", "post_dark", "pause_dark", "collect_dark", "cancel_dark", "finish", "interrupt",
+                "night_decision")
 
 
 class RecorderLink:

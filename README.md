@@ -3,13 +3,13 @@
 </p>
 
 <p align="center">
-  <b>Unattended, dark-bracketed time-resolved spectroscopy with Ocean Insight spectrometers on Windows.</b>
+  <b>Unattended time-resolved spectroscopy with Ocean Insight spectrometers on Windows and Linux.</b>
 </p>
 
-LightKeeper records a raw spectrum on a fixed time grid, every second, from before dawn to after dusk. You don't need to
-watch it. Each run is bracketed by dark sets that cover every integration time the run may use, so no darks are needed
-in the field. Fast bursts store every scan at scheduled times. A background recorder survives a closed window, a crash,
-a USB fault or a Windows restart. It is the sibling of [GammaKeeper](https://github.com/Fisicas/GammaKeeper), with the
+LightKeeper records a raw spectrum on a fixed time grid, every second, from before dawn to after dusk. Covered detector
+dark sets can bracket a run at each planned integration time. The recorder can also archive the open-port spectrum near
+midnight. Fast bursts store every scan at scheduled times. Closing the window leaves the recorder running.
+It is the sibling of [GammaKeeper](https://github.com/Fisicas/GammaKeeper), with the
 same rules and look, but for optical spectra (ultraviolet to near-infrared) instead of gamma-ray spectra. The trace behind the logo is real: daylight through a diffuser
 at a forest edge, with the vegetation red edge near 700 nm and both branches of the O₂ A-band at 760 nm, at the detector's full resolution.
 
@@ -33,7 +33,7 @@ at a forest edge, with the vegetation red edge near 700 nm and both branches of 
   - A supervisor restarts a crashed recorder and resumes the run as a new segment.
   - A watchdog resumes the run if the recorder and supervisor die together.
   - USB faults reopen the spectrometer by serial number.
-  - After Windows sign-in, an interrupted, opted-in run resumes from its journal if it was recording or armed and its scheduled stop has yet to pass. LightKeeper opens the window once the run is ready. Idle sessions leave no startup entry.
+  - Run-scoped recovery uses Task Scheduler on Windows and a systemd user timer on supported Linux desktops.
   - Closing the window never stops a run.
 - **Honest timing.** All stored times are UTC nanoseconds. An SNTP clock check runs at Start, hourly and at Stop, and the
   offset is saved with the data.
@@ -62,7 +62,7 @@ LightKeeper finds Ocean spectrometers on USB through two backends. It tries Ocea
 (OceanDirect) and a **USB650** (seabreeze). Other models should work, but are untested; please open an issue with what you try.
 If more than one is attached, it opens the one used last; pick another in the Spectrometer list to switch.
 
-- **seabreeze:** if it is not installed, the window installs it once into `%LOCALAPPDATA%\LightKeeper\deps`, leaving the Python
+- **seabreeze on Windows:** if it is not installed, the window installs it once into `%LOCALAPPDATA%\LightKeeper\deps`, leaving the Python
   environment unchanged. This needs internet access the first time. Saturation and exposure thresholds scale to each
   detector's range: 60,000 counts on 16-bit, 3,749 on the 12-bit USB650.
 
@@ -73,7 +73,8 @@ If more than one is attached, it opens the one used last; pick another in the Sp
 
 ## Quick start
 
-You need:
+For Linux, follow the [Ubuntu setup and USB instructions](docs/linux.md). On Windows you need the following.
+
 - Windows 10 or 11;
 - Python 3.12 with PySide6, NumPy, SciPy, Matplotlib and h5py;
 - the [OceanDirect SDK](https://www.oceaninsight.com/) installed at its default location, or wherever
@@ -88,7 +89,7 @@ You need:
 3. **Plan.** Enter the label, site, daily start and stop, and **Number of days**. Check the **Schedule** tab. A series writes a dated folder and numbered spectra files for each day, beginning with `day_01` for a new label.
 4. **Start run…** Cover the input for the pre-run dark set. Uncover it when asked, then press **Continue**. The run
    waits in STANDBY until the start time.
-5. **Backgrounds.** At the daily stop, choose **Take covered dark** or **Later**. Wait for the paused prompt before covering the port. With **Try a midnight background** selected, the recorder screens the open-port signal near local midnight and reports a qualifying capture. A sky-facing USB650 also offers an earlier low-light check.
+5. **Midnight spectra.** Select **After** and **Collect a midnight spectrum**. If the post-run dark is deferred, the recorder offers 600 seconds to choose a covered dark. Choose Yes, remove the fiber, cap the spectrometer opening and confirm when ready. If you decline or the timer expires, leave the fiber connected. The recorder saves the raw open-port measurements for later analysis. Only covered darks can be used for subtraction.
 6. **Later covered darks.** Use the dark control during acquisition, or open **More → Add covered dark to a finished run…** and select the day's folder.
 
 | Setting | Environment variable | Default |
@@ -110,6 +111,7 @@ For a direct Git checkout that follows `origin/main`, run `git pull --ff-only` w
 | Document | Contents |
 |---|---|
 | [Manual](docs/manual.md) | window, run sequence, file format, calibration, sun scheduling, background recorder and resume |
+| [Linux setup](docs/linux.md) | Ubuntu dependencies, USB backends, launcher and recovery |
 | [Changelog](CHANGELOG.md) | release notes |
 | [Third-party notices](THIRD_PARTY.md) | OceanDirect SDK, NIST ASD data |
 

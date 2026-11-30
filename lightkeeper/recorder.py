@@ -28,9 +28,9 @@ import traceback
 from multiprocessing.connection import Listener
 from pathlib import Path
 
-from PySide6 import QtCore, QtWidgets as Q
+from PySide6 import QtCore, QtGui, QtWidgets as Q
 
-from . import APP_NAME, VERSION
+from . import APP_NAME, VERSION, night_prompt
 from .devices import shutdown_sdk
 from .engine import Engine
 from .icons import state_icon
@@ -47,7 +47,8 @@ HISTORY_SPARSE = 2400         # older slots kept every N-th (N doubles as needed
 LABELS = {"RECORDING": "recording", "BURST": "fast burst", "STANDBY": "armed, waiting for the start time",
           "DARK": "acquiring background", "AWAIT_COVER": "paused for a covered dark",
           "AWAIT_UNCOVER": "waiting: uncover the input, then Continue",
-          "POST_RUN": "recording finished: post-run darks needed", "WAITING_DEVICE": "waiting for the spectrometer",
+          "POST_RUN": "recording finished: post-run darks needed", "NIGHT_PROMPT": "night spectrum decision",
+          "WAITING_DEVICE": "waiting for the spectrometer",
           "PREVIEW": "closing", "IDLE": "connected", "DISCONNECTED": "starting"}
 
 
@@ -189,6 +190,9 @@ class Recorder(QtCore.QObject):
         self._registration = None
         self._previous_registrations = {}
         self.background_notification = None
+        self.night_prompt = None
+        self._prompt_box = self._prompt_key = None
+        self._night_manual = False
         self._background_notified_at = 0.0
         self._recovery_stop = None
         if args.resume:
@@ -197,7 +201,7 @@ class Recorder(QtCore.QObject):
             self.plan = RunPlan.from_dict(meta.get("plan", {}))
             self.serial = args.serial or st.get("serial") or meta.get("device", {}).get("serial", "")
             self.run_status = st.get("status")
-            if args.resume_source == "windows_restart":
+            if args.resume_source in ("windows_restart", "linux_restart"):
                 self._recovery_stop = recovery_deadline(st)
         else:
             self.plan = RunPlan.from_dict(read_json(Path(args.plan)) or {})
@@ -210,7 +214,7 @@ class Recorder(QtCore.QObject):
         self.logs = collections.deque(maxlen=500)
         self.last_slot = None; self._last_scan_tx = 0.0; self._last_err_note = 0.0; self._start_sent = False
         self._run_requested = False   # 0.3.2: start/resume sent; never reconnect after this
-        self._show_recovered_run = args.resume_source == "windows_restart"
+        self._show_recovered_run = args.resume_source in ("windows_restart", "linux_restart")
         self._connect_deadline = time.time() + 60; self._next_connect = 0.0; self._connecting = False
         self.engine = Engine()
         self.hub = Hub(self._command, self._snapshot)
@@ -245,13 +249,14 @@ class Recorder(QtCore.QObject):
         self.a_detail = m.addAction(""); self.a_detail.setEnabled(False)
         m.addSeparator()
         m.addAction("Open LightKeeper window", self._open_window)
-        self.a_folder = m.addAction("Open run folder", lambda: self.run_dir and os.startfile(str(self.run_dir)))
+        self.a_folder = m.addAction("Open run folder", lambda: self.run_dir and
+                                    QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.run_dir))))
         m.addSeparator()
         self.a_continue = m.addAction("Continue (input uncovered)", lambda: self._confirm_cmd(
-            "continue", "Uncover the input", "Remove the cover WITHOUT moving the fiber/diffuser, then press Continue.", "Continue"))
+            "continue", "Restore the input", night_prompt.RESTORE, "Continue"))
         self.a_pause_dark = m.addAction("Pause for a covered dark…", lambda: self._command("pause_dark", ()))
         self.a_post = m.addAction("Record post-run darks…", lambda: self._command("pause_dark", ()))
-        self.a_record_dark = m.addAction("Input is covered — record dark", lambda: self._command("collect_dark", ()))
+        self.a_record_dark = m.addAction(night_prompt.COVERED, lambda: self._command("collect_dark", ()))
         self.a_cancel_dark = m.addAction("Input is uncovered — cancel dark", lambda: self._command("cancel_dark", ()))
         self.a_skip = m.addAction("Skip post-run darks…", lambda: self._confirm_cmd(
             "finish", "Skip post-run darks", "Close the run WITHOUT a post-run dark set?", "Close without darks"))
@@ -316,7 +321,7 @@ class Recorder(QtCore.QObject):
         self.a_cancel_dark.setVisible(s == "AWAIT_COVER")
         self.a_post.setVisible(s == "POST_RUN"); self.a_skip.setVisible(s == "POST_RUN")
         self.a_stop.setEnabled(s in ("STANDBY", "RECORDING", "BURST", "AWAIT_UNCOVER"))
-        self.a_int.setEnabled(have_run and s in ("STANDBY", "RECORDING", "BURST", "AWAIT_COVER", "AWAIT_UNCOVER", "POST_RUN"))
+        self.a_int.setEnabled(have_run and s in ("STANDBY", "RECORDING", "BURST", "AWAIT_COVER", "AWAIT_UNCOVER", "POST_RUN", "NIGHT_PROMPT"))
 
     # ---------------------------------------------------------------- commands from windows / tray
     def _command(self, name, args):
@@ -328,9 +333,11 @@ class Recorder(QtCore.QObject):
     # ---------------------------------------------------------------- device connection
     def _try_connect(self):
         self._connecting = True
-        self.engine.send("connect_serial", self.serial, self.plan.edc, self.plan.nlc, self.args.device_id)
+        self.engine.send("connect_serial", self.serial, self.plan.edc, self.plan.nlc, self.args.device_id,
+                         self.plan.device_backend)
 
     def _tick(self):
+        self._sync_prompt()
         if self._connecting is False and self.state == "WAITING_DEVICE" and self.device is None and not self._run_requested \
                 and time.time() >= self._next_connect:
             stop = self._recovery_stop
@@ -356,7 +363,8 @@ class Recorder(QtCore.QObject):
         return dict(type="snapshot", pid=os.getpid(), serial=self.serial, version=VERSION, state=self.state, detail=self.detail,
                     device=self.device, run=self.run, darks=self.darks, hot=self.hot, scan=self.scan, int_us=self.int_us,
                     counters=dict(self.counters), history=list(self.sparse) + list(self.recent), sparse_stride=self.sparse_stride,
-                    logs=list(self.logs), last_slot=self.last_slot, background_notification=self.background_notification)
+                    logs=list(self.logs), last_slot=self.last_slot, background_notification=self.background_notification,
+                    night_prompt=self.night_prompt, night_manual=self._night_manual)
 
     def _keep_history(self, e):
         self.n_hist += 1
@@ -370,8 +378,73 @@ class Recorder(QtCore.QObject):
         self.recent.append(e)
 
     def _set_state(self, s, detail=""):
+        if self.state == "NIGHT_PROMPT" and s == "AWAIT_COVER":
+            self._night_manual = True
+        if s not in ("AWAIT_COVER", "POST_RUN", "DARK", "AWAIT_UNCOVER"):
+            self._night_manual = False
+        if s != "NIGHT_PROMPT":
+            self.night_prompt = None
         self.state, self.detail = s, detail
         self._refresh_tray()
+        QtCore.QTimer.singleShot(0, self._sync_prompt)
+
+    def _sync_prompt(self):
+        """One nonmodal desktop prompt per decision even when the main window is closed."""
+        state = self.state
+        offer = self.night_prompt if state == "NIGHT_PROMPT" else None
+        key = None
+        if offer:
+            seconds = night_prompt.seconds_remaining(offer["deadline"])
+            if seconds:
+                key = (state, offer["dir"], offer["deadline"])
+                text, yes, no = night_prompt.question(seconds), night_prompt.YES, night_prompt.NO
+        elif state in ("AWAIT_COVER", "AWAIT_UNCOVER") and (self._night_manual or not self.hub.n_clients):
+            key = (state, str(self.run_dir))
+            if state == "AWAIT_COVER":
+                if self._night_manual:
+                    text, yes, no = night_prompt.COVER, night_prompt.COVERED, "Fiber restored — cancel"
+                else:
+                    text = "Recorder paused. Fully cover the spectrometer input before recording the dark."
+                    yes, no = "Input covered — record", "Port open — cancel"
+            else:
+                text, yes, no = night_prompt.RESTORE, night_prompt.RESTORED, None
+        if key == self._prompt_key:
+            if offer and key and self._prompt_box is not None:
+                self._prompt_box.setText(text)
+            return
+        self._prompt_key = key
+        if self._prompt_box is not None:
+            self._prompt_box.hide()
+            self._prompt_box.deleteLater()
+            self._prompt_box = None
+        if key is None:
+            return
+
+        box = Q.QMessageBox(Q.QMessageBox.Icon.Question, f"{APP_NAME} · Night spectrum" if offer else
+                            f"{APP_NAME} · Covered dark", text)
+        self._prompt_box = box
+        box.setInformativeText(Path(key[1]).name)
+        box.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
+        box.setWindowModality(QtCore.Qt.WindowModality.NonModal)
+        accept = box.addButton(yes, Q.QMessageBox.ButtonRole.AcceptRole)
+        if no:
+            box.addButton(no, Q.QMessageBox.ButtonRole.ActionRole)
+        dismiss = box.addButton("Dismiss", Q.QMessageBox.ButtonRole.RejectRole)
+        box.setEscapeButton(dismiss)
+        box.setDefaultButton(dismiss)
+
+        def decide(button):
+            if self._prompt_key != key or self.state != state or button is dismiss:
+                return
+            if offer and night_prompt.seconds_remaining(offer["deadline"]):
+                self._command("night_decision", (offer["dir"], offer["deadline"], button is accept))
+            elif not offer and state == "AWAIT_COVER":
+                self._command("collect_dark" if button is accept else "cancel_dark", ())
+            elif not offer and state == "AWAIT_UNCOVER" and button is accept:
+                self._command("continue", ())
+
+        box.buttonClicked.connect(decide)
+        box.show()
 
     # ---------------------------------------------------------------- engine events
     def _pump(self):
@@ -446,11 +519,10 @@ class Recorder(QtCore.QObject):
                 self._note("Recording", f"{self.run_dir.name if self.run_dir else ''}\nRecording until "
                                         f"{dt.datetime.fromisoformat(self.run['t_stop']):%a %H:%M}." if self.run else "Recording started.")
             if s == "AWAIT_COVER" and self.hub.n_clients == 0:
-                self._note("Ready for a covered dark", "Cover the input, then choose 'Input is covered — record dark' "
-                           "in the tray menu.", "warning", force=True)
+                self._note("Ready for a covered dark", "Cover the input and confirm in the LightKeeper prompt.", "warning", force=True)
             if s == "AWAIT_UNCOVER" and self.hub.n_clients == 0:
-                self._note("Uncover the input", "Uncover the input without moving it, then choose "
-                                                "Continue in this icon's menu (or in the LightKeeper window).", "warning", force=True)
+                self._note("Uncover the input", "Uncover the input, restore the fiber and choose Continue.",
+                           "warning", force=True)
             if (s == "STANDBY" and prev != "STANDBY" and self.run
                     and time.monotonic() - self._background_notified_at > 15):
                 self._note("Armed", f"Recording starts {dt.datetime.fromisoformat(self.run['t_start']):%a %H:%M:%S}. "
@@ -461,19 +533,27 @@ class Recorder(QtCore.QObject):
             self._note("Run finished — post-run darks", "Choose 'Record post-run darks…' in this icon's menu "
                        "or in the LightKeeper window. Cover the input when prompted.", "warning", force=True)
             return True
+        if t == "night_prompt":
+            self.night_prompt = dict(e)
+            QtCore.QTimer.singleShot(0, self._sync_prompt)
+            return True
         if t == "background_notification":
             e["serial"] = self.serial
             self.background_notification = dict(e)
             self._background_notified_at = time.monotonic()
             try:
                 path = app_home() / "logs" / f"background_{session_path(self.serial).stem}.json"
+                prior = read_json(path) or {}
+                if (prior.get("acquired_local") == e["acquired_local"] and prior.get("session") == e.get("session")
+                        and prior.get("dir") == e.get("dir")):
+                    return True  # The window deduplicates replay by serial and acquisition time too.
                 write_json_atomic(path, e)
             except OSError as exc:
                 self.logs.append(f"Could not save desktop notification: {exc}")
-            self._note("Night background", e["text"], "info", force=True)
+            self._note("Night spectrum saved", e["text"], "info", force=True)
             return True
         if t == "background_missed":
-            self._note("Covered dark requested", f"No low-light background qualified for {Path(e['dir']).name}. "
+            self._note("Night spectrum missed", f"No night spectrum was saved for {Path(e['dir']).name}. "
                        "You can still add a covered dark.", "warning", force=True)
             return True
         if t == "day_closed":
@@ -551,7 +631,7 @@ def main(argv=None) -> int:
     ap.add_argument("--plan"); ap.add_argument("--resume"); ap.add_argument("--serial", default="")
     ap.add_argument("--device-id", type=int, default=None)
     ap.add_argument("--resume-source", default="manual",
-                    choices=("manual", "watchdog", "windows_restart", "supervisor_restart"))
+                    choices=("manual", "watchdog", "windows_restart", "linux_restart", "supervisor_restart"))
     args = ap.parse_args(argv)
     if bool(args.plan) == bool(args.resume):
         print("give exactly one of --plan or --resume"); return EXIT_REFUSED

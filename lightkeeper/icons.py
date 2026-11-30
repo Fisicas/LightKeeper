@@ -15,7 +15,7 @@ ICON_SVG = f"""<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>
 
 # tray badge colour per engine state (None = no badge)
 BADGE = {"RECORDING": RED, "BURST": ORANGE, "STANDBY": BLUE, "DARK": PURPLE, "AWAIT_COVER": AMBER, "AWAIT_UNCOVER": AMBER, "POST_RUN": AMBER,
-         "WAITING_DEVICE": GREY, "PREVIEW": None, "IDLE": None, "DISCONNECTED": GREY}
+         "NIGHT_PROMPT": AMBER, "WAITING_DEVICE": GREY, "PREVIEW": None, "IDLE": None, "DISCONNECTED": GREY}
 
 
 def _render(size: int, badge: str | None) -> QtGui.QImage:

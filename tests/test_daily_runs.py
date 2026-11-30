@@ -57,22 +57,27 @@ class TestDailyRuns(unittest.TestCase):
         self.engine.ctx["meta"]["recording_end_local"] = self.stop.isoformat()
         self.assertEqual(self.engine.state, "POST_RUN")
 
-    def test_midnight_retry_then_next_day_files_and_explicit_stop(self):
+    def test_midnight_countdown_then_raw_archive_and_next_day(self):
         original = self.start_run()
         self.assertIn("day_01", original.name)
         journal = lambda fp: json.loads((fp / "run_state.json").read_text())
         self.end_day()
-        with patch.object(self.engine, "_try_night_background", side_effect=[False, True]) as try_bg:
-            self.engine._tick_post_run()
-            self.assertEqual(try_bg.call_count, 0)
-            self.clock.return_value = local(6, 0)
-            self.engine._tick_post_run()
-            self.clock.return_value = local(6, 0, 1)
-            self.engine._tick_post_run()
-            self.assertEqual(try_bg.call_count, 1)
-            self.clock.return_value = local(6, 0, 5)
-            self.engine._tick_post_run()
-            self.assertEqual(try_bg.call_count, 2)
+        self.engine._tick_post_run()
+        self.assertEqual(self.engine.state, "POST_RUN")
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        self.assertEqual(self.engine.state, "NIGHT_PROMPT")
+        deadline = self.engine.ctx["night_prompt_deadline"]
+        self.assertEqual(deadline, local(6, 0, 10).timestamp())
+        self.clock.return_value = local(6, 0, 9)
+        self.engine._tick_post_run()
+        self.assertEqual(self.engine.ctx["dark_sets"], [])
+        self.clock.return_value = local(6, 0, 10)
+        self.engine._c_night_decision(str(original), deadline, True)  # Too late to request a covered dark.
+        records = journal(original)["dark_sets"]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["consent"], "timeout")
+        self.assertTrue(records[0]["complete"])
         child = self.engine.ctx["dir"]
         self.assertEqual(self.engine.state, "STANDBY")
         self.assertIn("day_02", child.name)
@@ -90,7 +95,7 @@ class TestDailyRuns(unittest.TestCase):
         self.start_run()
         self.end_day()
         self.clock.return_value = local(6, 1)
-        with patch.object(self.engine, "_try_night_background") as probe:
+        with patch.object(self.engine, "_archive_night_spectra") as probe:
             self.engine._tick_post_run()
             probe.assert_not_called()
         self.assertEqual(self.engine.ctx["plan"].day_index, 2)
@@ -98,7 +103,7 @@ class TestDailyRuns(unittest.TestCase):
         self.end_day()
         self.engine.ctx["dark_sets"].append(dict(label="manual", complete=True))
         self.clock.return_value = local(7, 0)
-        with patch.object(self.engine, "_try_night_background") as probe:
+        with patch.object(self.engine, "_archive_night_spectra") as probe:
             self.engine._tick_post_run()
             probe.assert_not_called()
         self.assertIsNone(self.engine.ctx)
@@ -107,13 +112,139 @@ class TestDailyRuns(unittest.TestCase):
         self.start_run(early_sky_background=True)
         self.end_day()
         self.clock.return_value = local(5, 18)
-        with patch.object(self.engine, "_try_night_background", return_value=False) as probe:
+        with patch.object(self.engine, "_sky_is_dim", return_value=False) as probe:
             self.engine.ctx["meta"]["device"]["model"] = "MayaPro2000"
             self.engine._tick_post_run()
             probe.assert_not_called()
             self.engine.ctx["meta"]["device"]["model"] = "USB650"
             self.engine._tick_post_run()
             probe.assert_called_once()
+
+    def test_restart_keeps_deadline_and_decline_archives_once(self):
+        first = self.start_run()
+        self.end_day()
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        deadline = self.engine.ctx["night_prompt_deadline"]
+        self.engine._c_interrupt()
+        self.clock.return_value = local(6, 0, 5)
+        self.engine._c_resume(first)
+        self.assertEqual(self.engine.state, "NIGHT_PROMPT")
+        self.assertEqual(self.engine.ctx["night_prompt_deadline"], deadline)
+        self.engine._c_night_decision("wrong run", deadline, True)
+        self.engine._c_night_decision(str(first), deadline - 60, True)
+        self.assertEqual(self.engine.state, "NIGHT_PROMPT")
+        self.engine._c_night_decision(str(first), deadline, False)
+        self.engine._c_night_decision(str(first), deadline, False)
+        records = json.loads((first / "run_state.json").read_text())["dark_sets"]
+        self.assertEqual([(r["label"], r["consent"]) for r in records], [("night", "declined")])
+        self.assertEqual(self.engine.state, "STANDBY")
+
+    def test_yes_waits_for_physical_confirmation_and_uncover(self):
+        first = self.start_run()
+        self.end_day()
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        self.engine._c_night_decision(str(first), self.engine.ctx["night_prompt_deadline"], True)
+        self.assertEqual(self.engine.state, "AWAIT_COVER")
+        self.assertEqual(self.engine.ctx["dark_sets"], [])
+        self.engine._c_interrupt()
+        self.clock.return_value = local(6, 0, 12)
+        self.engine._c_resume(first)
+        self.assertEqual(self.engine.state, "AWAIT_COVER")
+        self.engine._c_collect_dark()
+        self.assertEqual(self.engine.state, "AWAIT_UNCOVER")
+        records = self.engine.ctx["dark_sets"]
+        self.assertEqual([(r["label"], r["use_for_background"]) for r in records], [("post", True)])
+        self.engine._c_continue()
+        self.assertEqual(self.engine.state, "STANDBY")
+
+    def test_restart_after_timeout_retries_failed_raw_capture_without_new_consent(self):
+        first = self.start_run()
+        self.end_day()
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        self.engine._c_interrupt()
+        self.clock.return_value = local(6, 0, 12)
+        with patch.object(self.engine, "_archive_night_spectra", side_effect=RuntimeError("device busy")) as capture:
+            self.engine._c_resume(first)
+            self.engine._tick_post_run()
+            capture.assert_called_once()
+        self.assertEqual(self.engine.state, "POST_RUN")
+        self.clock.return_value = local(6, 0, 13)
+        self.engine._tick_post_run()
+        self.assertEqual(self.engine.state, "STANDBY")
+        records = json.loads((first / "run_state.json").read_text())["dark_sets"]
+        self.assertEqual([(r["label"], r["consent"]) for r in records], [("night", "timeout")])
+
+    def test_cancel_after_yes_requires_operator_to_confirm_open_then_saves_raw(self):
+        first = self.start_run()
+        self.end_day()
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        self.engine._c_pause_dark()  # A stale, unscoped command from the post-run screen.
+        self.assertEqual(self.engine.state, "NIGHT_PROMPT")
+        self.engine._c_night_decision(str(first), self.engine.ctx["night_prompt_deadline"], True)
+        self.engine._c_cancel_dark()
+        self.assertEqual(self.engine.state, "STANDBY")
+        records = json.loads((first / "run_state.json").read_text())["dark_sets"]
+        self.assertEqual([(r["label"], r["consent"]) for r in records], [("night", "cover_cancelled")])
+
+    def test_completed_night_notice_replayed_without_recapture(self):
+        for notice_already_saved in (False, True):
+            with self.subTest(notice_already_saved=notice_already_saved):
+                self.clock.return_value = self.start
+                first = self.start_run(run_days=1, label=f"overnight_{int(notice_already_saved)}")
+                self.end_day()
+                self.clock.return_value = local(6, 0)
+                self.engine._tick_post_run()
+                self.clock.return_value = local(6, 0, 10)
+                self.engine.ctx["night_answer"] = "timeout"
+                self.engine._dark_set("night")  # All rows and the complete journal are on disk.
+                record, = self.engine.ctx["dark_sets"]
+                if notice_already_saved:
+                    self.engine._notify_night_saved(record)
+                self.engine._c_interrupt()
+                with (patch.object(self.engine, "emit", wraps=self.engine.emit) as emit,
+                      patch.object(self.engine, "_archive_night_spectra") as capture):
+                    self.engine._c_resume(first)
+                capture.assert_not_called()
+                notices = [call.kwargs for call in emit.call_args_list if call.args == ("background_notification",)]
+                notice, = notices
+                self.assertEqual(notice["acquired_local"], record["end_local"])
+                self.assertEqual(notice["session"], record["session"])
+                self.assertFalse(notice["use_for_background"])
+                meta = json.loads((first / "run_metadata.json").read_text())
+                self.assertEqual(meta["background_notification"], notice)
+                self.assertEqual(meta["dark_sets"], [record])
+
+    def test_crash_between_cover_confirmation_and_acquisition_requires_uncover(self):
+        first = self.start_run()
+        self.end_day()
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        self.engine._c_night_decision(str(first), self.engine.ctx["night_prompt_deadline"], True)
+        with patch.object(self.engine, "_c_post_dark"):
+            self.engine._c_collect_dark()  # Stop immediately after journaling the operator's confirmation.
+        self.engine._c_interrupt()
+        self.clock.return_value = local(6, 7)
+        self.engine._c_resume(first)
+        self.assertEqual(self.engine.state, "AWAIT_UNCOVER")
+        self.assertEqual(self.engine.ctx["dir"], first)
+        self.assertFalse(self.engine.ctx["uncovered"])
+        self.engine._c_continue()
+        self.assertEqual(self.engine.ctx["plan"].day_index, 2)
+
+    def test_last_attended_night_waits_for_fiber_reconnection(self):
+        first = self.start_run(run_days=1)
+        self.end_day()
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        self.engine._c_night_decision(str(first), self.engine.ctx["night_prompt_deadline"], True)
+        self.engine._c_collect_dark()
+        self.assertEqual(self.engine.state, "AWAIT_UNCOVER")
+        self.engine._c_continue()
+        self.assertIsNone(self.engine.ctx)
 
     def test_resume_before_handoff_after_user_covered_port(self):
         first = self.start_run()
@@ -144,6 +275,26 @@ class TestDailyRuns(unittest.TestCase):
         self.assertEqual(self.engine.ctx["dir"], child)
         self.assertEqual(self.engine.ctx["segment"], 1)
         self.assertEqual(len(list(self.folder.glob("*day_02*"))), 1)
+
+    def test_rollover_follows_confirmed_data_volume(self):
+        location = dict(path=str(self.folder), filesystem_uuid="test-uuid", relative_path="data")
+        with patch("lightkeeper.engine.resolve_path", return_value=self.folder):
+            first = self.start_run(out_dir_location=location)
+            self.end_day()
+            with patch.object(self.engine, "_advance_day"):
+                self.engine._c_finish()
+        new_root = self.folder / "remounted"
+        new_root.mkdir()
+        expected = self.engine.ctx["next_day_dir"]
+        with patch("lightkeeper.engine.resolve_path", return_value=None), self.assertRaises(OSError):
+            self.engine._advance_day()
+        with patch("lightkeeper.engine.resolve_path", return_value=new_root):
+            with self.assertRaises(OSError):
+                self.engine._advance_day()
+            first.rename(new_root / first.name)
+            self.engine._advance_day()
+        self.assertEqual(self.engine.ctx["dir"], new_root / expected)
+        self.assertFalse((self.folder / expected).exists())
 
     def test_stop_cancels_remaining_days_and_keeps_completed_file(self):
         first = self.start_run(run_days=4)

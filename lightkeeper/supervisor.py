@@ -79,13 +79,13 @@ def main(argv=None) -> int:
             st = read_json(run_dir / "run_state.json") or {}
             if st.get("status") != "open" or (run_dir / "watchdog_off.json").exists():
                 say("automatic resume is no longer scheduled"); return EXIT_REFUSED
-            if source == "windows_restart":
+            if source in ("windows_restart", "linux_restart"):
                 try:
                     stop = recovery_deadline(st)
                 except (KeyError, TypeError, ValueError):
                     say("the scheduled stop time is missing or invalid"); return EXIT_REFUSED
                 if not restart_phase_ok(st) or dt.datetime.now(stop.tzinfo) >= stop:
-                    say("run is no longer awaiting acquisition after a Windows restart"); return EXIT_REFUSED
+                    say("run is no longer awaiting acquisition after restart"); return EXIT_REFUSED
     env = dict(os.environ, LIGHTKEEPER_SUPERVISOR_PID=str(os.getpid()))
     child_args = [a for a in argv]
     crashes: list[float] = []

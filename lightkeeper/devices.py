@@ -18,6 +18,7 @@ Only one program can hold a USB spectrometer: close OceanView first.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import sys
@@ -26,7 +27,11 @@ from pathlib import Path
 
 import numpy as np
 
+IS_LINUX = sys.platform.startswith("linux")
+
+
 SIM_ID = -1
+SIM_LABEL = "Simulator (synthetic spectra, no hardware)"
 MAYA_FLOOR_US = 8000
 SB_PREFIX = "sb:"                 # device id of a seabreeze spectrometer: "sb:<serial>"
 OD_PREFIX = "od:"                 # an OceanDirect one: "od:<serial>" (its integer ids change at every USB rescan)
@@ -37,6 +42,10 @@ SEABREEZE_PINS = ("seabreeze==2.11.0", "pyusb==1.3.1", "libusb-package==1.0.30.1
 BASE_LEVELS = dict(sat=60000.0, step_down=55000.0, target_high=40000.0, low_p995=15000.0)
 
 
+def simulator_only() -> bool:
+    return os.environ.get("LIGHTKEEPER_SIMULATOR_ONLY") == "1"
+
+
 def levels(max_counts=None) -> dict:
     """Saturation and exposure thresholds for a detector whose largest count is max_counts.
     16-bit detectors use the values LightKeeper has always used; a 12-bit USB650 (4095) gets 3749 / 3437 / 2500 / 937."""
@@ -44,7 +53,13 @@ def levels(max_counts=None) -> dict:
     return {n: round(v * k, 1) for n, v in BASE_LEVELS.items()}
 
 
+def wavelength_digest(wavelengths) -> str:
+    return hashlib.sha256(np.asarray(wavelengths, dtype="<f8").tobytes()).hexdigest()
+
+
 def deps_dir() -> Path:
+    if IS_LINUX:
+        return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "lightkeeper" / "deps"
     return Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "LightKeeper" / "deps"
 
 
@@ -62,15 +77,31 @@ def _sb_import():
             pass
     seabreeze.use("pyseabreeze", pyusb_backend="libusb1")
     from seabreeze.pyseabreeze.transport import USBTransport, _pyusb_backend_instances
-    _pyusb_backend_instances["libusb1"] = libusb_package.get_libusb1_backend()
+    libusb = libusb_package.get_libusb1_backend()
+    _pyusb_backend_instances["libusb1"] = libusb
     from seabreeze.pyseabreeze.api import _seabreeze_device_factory
     from seabreeze.spectrometers import Spectrometer
-    return dict(version=seabreeze.__version__, transport=USBTransport, factory=_seabreeze_device_factory, Spectrometer=Spectrometer)
+
+    backend = dict(version=seabreeze.__version__, root=str(Path(seabreeze.__file__).resolve().parent),
+                   transport=USBTransport, factory=_seabreeze_device_factory, Spectrometer=Spectrometer)
+    if IS_LINUX:
+        from seabreeze.pyseabreeze.transport import USBTransportHandle
+        from usb.util import dispose_resources
+
+        class USB650Handle(USBTransportHandle):
+            def close(self):
+                # A USB reset on close can interrupt WSL's next open after discovery.
+                _try(lambda: dispose_resources(self.pyusb_device))
+
+        backend.update(usb_handle=USB650Handle, libusb=libusb)
+    return backend
 
 
 def seabreeze_backend():
     """The seabreeze pieces, or None (seabreeze_error() says why)."""
     global _SB
+    if simulator_only():
+        return None
     if _SB is None:
         try:
             _SB = _sb_import()
@@ -88,9 +119,11 @@ def ensure_seabreeze(install: bool = True, log=None) -> bool:
     deps_dir() (--no-deps: NumPy is already there; the Python environment itself is not changed).
     Returns True if seabreeze can be used. Never raises."""
     global _SB
+    if simulator_only():
+        return False
     if seabreeze_backend() is not None:
         return True
-    if not install or os.environ.get("LIGHTKEEPER_NO_INSTALL") == "1":
+    if IS_LINUX or not install or os.environ.get("LIGHTKEEPER_NO_INSTALL") == "1":
         return False
     import subprocess
     exe = Path(sys.executable)
@@ -117,9 +150,18 @@ def ensure_seabreeze(install: bool = True, log=None) -> bool:
 def sdk():
     """(OceanDirectAPI singleton, SDK root)."""
     global _SDK
+    if simulator_only():
+        raise RuntimeError("OceanDirect is unavailable in simulator mode.")
     if _SDK is None:
-        root = Path(os.environ.get("OCEANDIRECT_HOME", r"C:\Program Files\Ocean Optics\OceanDirect SDK"))
-        py, lib = root / "Python", root / "lib"
+        if IS_LINUX:
+            root = Path(os.environ.get("OCEANDIRECT_HOME") or "/opt/OceanDirect")
+            py = root / "python"
+            if not (py / "oceandirect" / "OceanDirectAPI.py").is_file():
+                raise FileNotFoundError(f"OceanDirect Python bindings are missing under {py}")
+        else:
+            root = Path(os.environ.get("OCEANDIRECT_HOME", r"C:\Program Files\Ocean Optics\OceanDirect SDK"))
+            py = root / "Python"
+        lib = root / "lib"
         if py.is_dir() and str(py) not in sys.path:
             sys.path.insert(0, str(py))
         if hasattr(os, "add_dll_directory") and lib.is_dir():
@@ -140,6 +182,7 @@ def shutdown_sdk():
 
 
 OCEAN_VID = 0x2457
+USB650_PID = 0x1014
 
 
 def drain_usb(log=None) -> int:
@@ -198,15 +241,53 @@ def _od_open_names(api):
 def _od_list():
     """[(id, model, serial, error)] of the spectrometers OceanDirect finds; each is opened briefly to read its name
     (OceanDirect 3.1 cannot read a serial number before the device is opened). Stale USB input is drained first."""
-    drain_usb()
+    if IS_LINUX:
+        # OceanDirect's broad USB enumeration can disrupt the USB650's next EEPROM read.
+        if not _linux_oceandirect_candidate():
+            return []
+    else:
+        drain_usb()
     api, _ = sdk()
     api.find_usb_devices()
     return _od_open_names(api)
 
 
+def _linux_oceandirect_candidate() -> bool:
+    """Skip OceanDirect discovery when the only attached Ocean device is the legacy USB650."""
+    for product in Path("/sys/bus/usb/devices").glob("*/idProduct"):
+        try:
+            if product.with_name("idVendor").read_text().strip() == "2457" and product.read_text().strip() != "1014":
+                return True
+        except OSError:  # The device disappeared while enumerating.
+            continue
+    return False
+
+
 def _model_key(name: str) -> str:
     """OceanDirect says 'MayaPro2000', seabreeze 'MAYA2000PRO': compare the letters and digits, in any order."""
     return "".join(sorted(c for c in str(name).upper() if c.isalnum()))
+
+
+def _usb650_handles(sb):
+    """Find only USB650 devices before constructing handles that can reset a device."""
+    import usb.core
+
+    for dev in usb.core.find(find_all=True, idVendor=OCEAN_VID, idProduct=USB650_PID, backend=sb["libusb"]):
+        yield sb["usb_handle"](dev)
+
+
+def _open_usb650(device, open_device):
+    try:
+        return open_device()
+    except OSError as error:
+        from usb.core import USBTimeoutError
+
+        if not isinstance(error, USBTimeoutError):
+            raise
+        # The first EEPROM read can time out after a WSL handoff.
+        _try(device.close)
+        time.sleep(0.15)
+        return open_device()
 
 
 def _sb_list(skip_serials=(), skip_models=None):
@@ -218,16 +299,27 @@ def _sb_list(skip_serials=(), skip_models=None):
         return []
     skip = dict(skip_models or {})
     out = []
-    for u in sb["transport"].list_devices():
+    handles = _usb650_handles(sb) if IS_LINUX else sb["transport"].list_devices()
+    for u in handles:
+        attempted = None
         try:
             d = sb["factory"](u)
             key = _model_key(getattr(d, "_model_name", "") or "")
             if key and skip.get(key, 0) > 0:
                 skip[key] -= 1
                 continue
-            d.open(); model, serial = str(d.model), str(d.serial_number); d.close()
+            if IS_LINUX:
+                attempted = d
+                _open_usb650(d, d.open)
+            else:
+                d.open()
+                attempted = d
+            model, serial = str(d.model), str(d.serial_number)
         except Exception:          # in use (OceanDirect or another program holds it) or a USB error
             continue
+        finally:
+            if attempted is not None:
+                _try(attempted.close)
         if serial and serial not in skip_serials:
             out.append((SB_PREFIX + serial, model, serial))
     return out
@@ -242,6 +334,8 @@ def list_devices(include_sim: bool = True):
     """[(id, label)], error string or None. Do not call while a device is open.
     id: "od:<serial>" for OceanDirect (an int if its serial could not be read), "sb:<serial>" for seabreeze, SIM_ID for the
     simulator. Serials, not OceanDirect's integer ids: those change at every rescan, and seabreeze's search is one."""
+    if simulator_only():
+        return ([(SIM_ID, SIM_LABEL)] if include_sim else []), None
     out, errs, seen, models = [], [], set(), {}
     try:
         for i, model, serial, e in _od_list():
@@ -261,7 +355,7 @@ def list_devices(include_sim: bool = True):
     except Exception as e:
         errs.append(f"seabreeze: {e!r}")
     if include_sim:
-        out.append((SIM_ID, "Simulator (synthetic spectra, no hardware)"))
+        out.append((SIM_ID, SIM_LABEL))
     return out, ("; ".join(errs) or None)
 
 
@@ -269,6 +363,8 @@ def open_device(dev_id, edc: bool = True, nlc: bool = True):
     """Open a device by the id list_devices() gave."""
     if dev_id == SIM_ID:
         return SimDevice()
+    if simulator_only():
+        raise RuntimeError("Only the synthetic spectrometer is available in simulator mode.")
     if isinstance(dev_id, str) and dev_id.startswith(SB_PREFIX):
         return SeaBreezeDevice(dev_id[len(SB_PREFIX):], edc, nlc)
     if isinstance(dev_id, str) and dev_id.startswith(OD_PREFIX):
@@ -283,11 +379,15 @@ def open_by_serial(serial: str, edc: bool = True, nlc: bool = True, hint_id: int
     Raises RuntimeError if no attached device has that serial."""
     if not serial or str(serial).upper().startswith("SIM"):
         return SimDevice()
+    if simulator_only():
+        raise RuntimeError("Only the synthetic spectrometer is available in simulator mode.")
     seen = []
     try:
         if "OceanDirect" not in backends:
             raise LookupError("not searched")
-        if drain_usb():                 # 0.4.1: before OceanDirect touches anything (see drain_usb)
+        if IS_LINUX and not _linux_oceandirect_candidate():
+            raise LookupError("no OceanDirect USB device attached")
+        if not IS_LINUX and drain_usb():   # Windows 3.1.4 recovery workaround
             seen.append("stale USB input discarded")
         api, _ = sdk()
         api.find_usb_devices()
@@ -411,7 +511,25 @@ class SeaBreezeDevice:
         if sb is None:
             raise RuntimeError(f"seabreeze is not available: {seabreeze_error()}")
         self.sb_version = sb["version"]
-        self.spec = sb["Spectrometer"].from_serial_number(str(serial))
+        self.sdk_root = sb["root"]
+        if IS_LINUX:
+            open_error = None
+            for handle in _usb650_handles(sb):
+                device = sb["factory"](handle)
+                try:
+                    spec = _open_usb650(device, lambda: sb["Spectrometer"](device))
+                except (OSError, RuntimeError) as error:
+                    open_error = error
+                    _try(device.close)
+                    continue
+                if str(spec.serial_number) == str(serial):
+                    self.spec = spec
+                    break
+                spec.close()
+            else:
+                raise RuntimeError(f"USB650 {serial} is unavailable") from open_error
+        else:
+            self.spec = sb["Spectrometer"].from_serial_number(str(serial))
         try:
             self.serial = str(self.spec.serial_number); self.model = str(self.spec.model)
             self.device_id = SB_PREFIX + self.serial
@@ -451,7 +569,7 @@ class SeaBreezeDevice:
     def set_corrections(self, edc, nlc):
         f = self.spec._dev.f.spectrometer
         has_dark = bool(len(getattr(f, "_dark_pixel_indices", ()) or ())) and not self.legacy
-        has_nlc = hasattr(self.spec._dev.f, "nonlinearity_coefficients") and not self.legacy
+        has_nlc = getattr(self.spec._dev.f, "nonlinearity_coefficients", None) is not None and not self.legacy
         self.edc = bool(edc) if has_dark else None
         self.nlc = bool(nlc) if has_nlc else None
 
@@ -483,7 +601,7 @@ class SeaBreezeDevice:
 
     def info(self) -> dict:
         return dict(kind="seabreeze", backend=f"pyseabreeze {self.sb_version}", device_id=self.device_id, serial=self.serial,
-                    model=self.model, pixels=int(len(self.wavelengths)), sdk_root=str(deps_dir()), api_version=self.sb_version,
+                    model=self.model, pixels=int(len(self.wavelengths)), sdk_root=self.sdk_root, api_version=self.sb_version,
                     wl_first=float(self.wavelengths[0]), wl_last=float(self.wavelengths[-1]),
                     sdk_min_int_us=self.sdk_min_us, min_int_us_used=self.min_us, max_int_us=self.max_us,
                     electric_dark_correction=self.edc, nonlinearity_correction=self.nlc,

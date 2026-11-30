@@ -1,0 +1,6 @@
+# Direct runtime dependencies for Ubuntu 24.04 x86-64 and Python 3.12.
+PySide6==6.11.2
+numpy==2.5.3
+scipy==1.18.1
+matplotlib==3.11.2
+h5py==3.16.0

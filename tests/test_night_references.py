@@ -42,56 +42,62 @@ class TestNightReferences(unittest.TestCase):
         self.run_dir = eng.ctx["dir"]
         self.addCleanup(lambda: eng._c_interrupt("test complete") if eng.ctx else None)
 
-    def test_uncovered_candidate_and_later_covered_precedence(self):
+    def test_raw_open_port_archive_and_later_covered_reference(self):
         e = self.e
         e.set_state("POST_RUN")
-        self.assertTrue(e._try_night_background())
+        e._archive_night_spectra()
         s = e.ctx["dark_sets"][-1]
         self.assertFalse(s["covered"])
         self.assertTrue(s["complete"])
         self.assertEqual(s["label"], "night")
-        self.assertEqual(len(s["screening"]["probe_p995_counts"]), 3)
-        self.assertTrue(e.ctx["meta"]["background_notification"]["provisional"])
+        self.assertFalse(s["use_for_background"])
+        self.assertFalse(e.ctx["meta"]["background_notification"]["use_for_background"])
         self.assertFalse(e.darks)
-        self.assertEqual(e.state, "POST_RUN")
         files = list(self.run_dir.glob("spectra_*.h5"))
-        darks, source = runview.run_darks(files)
-        self.assertIn("uncovered", source)
-        np.testing.assert_allclose(darks[20_000], 271.0)
+        self.assertEqual(runview.run_darks(files), ({}, "none"))
+        with h5py.File(files[0]) as f:
+            self.assertNotIn("dark_scans", f)
+            g = f["night_spectra"]
+            self.assertFalse(g.attrs["use_for_background"])
+            self.assertFalse(g.attrs["covered"])
+            np.testing.assert_allclose(g["spectrum"][g["int_us"][:] == 20_000], 271.0)
         e._dark_set("post")
         darks, source = runview.run_darks(files)
         self.assertIn("post", source)
         np.testing.assert_allclose(darks[20_000], 269.0)
         self.assertEqual(e.ctx["meta"]["dark_sets"][0]["label"], "night")
 
-    def test_bright_probe_rejected_and_live_exposure_restored(self):
+    def test_bright_early_sky_probe_rejected_but_raw_capture_records_it(self):
         e = self.e
         e.set_state("POST_RUN")
         self.level = 50
         original = e.dev.int_us
-        self.assertFalse(e._try_night_background())
+        self.assertFalse(e._sky_is_dim())
         self.assertEqual(e.dev.int_us, original)
         self.assertFalse(e.ctx["dark_sets"])
-        self.assertEqual(e.state, "POST_RUN")
+        e._archive_night_spectra()
+        self.assertTrue(e.ctx["dark_sets"][0]["complete"])
+        self.assertFalse(e.darks)
 
-    def test_brightening_during_collection_leaves_partial_rows_ineligible(self):
+    def test_device_failure_leaves_partial_raw_rows_archived_and_ineligible(self):
         e = self.e
         e.set_state("POST_RUN")
-        original = e.dev.scan
+        original = e._scan
         def changing():
             if e.state == "DARK" and e.dev.int_us == 40_000:
-                return np.full(len(e.dev.wavelengths), 999.0)
+                raise RuntimeError("lost connection")
             return original()
-        e.dev.scan = changing
-        self.assertFalse(e._try_night_background())
+        e._scan = changing
+        with self.assertRaisesRegex(RuntimeError, "lost connection"):
+            e._archive_night_spectra()
         self.assertFalse(e.ctx["dark_sets"][0]["complete"])
         files = list(self.run_dir.glob("spectra_*.h5"))
         with h5py.File(files[0], "r") as h:
-            self.assertGreater(len(h["dark_scans/session"]), 0)
+            self.assertGreater(len(h["night_spectra/session"]), 0)
         self.assertEqual(runview.run_darks(files), ({}, "none"))
         self.assertFalse(e.darks)
         self.assertNotIn("background_notification", e.ctx["meta"])
-        self.assertEqual(e.state, "POST_RUN")
+        self.assertEqual(e.dev.int_us, 20_000)
 
     def test_pause_with_confirmed_cover_and_uncover(self):
         e = self.e
@@ -145,7 +151,7 @@ class TestNightReferences(unittest.TestCase):
     def test_late_covered_takes_precedence_over_the_uncovered_set(self):
         e = self.e
         e.set_state("POST_RUN")
-        self.assertTrue(e._try_night_background())
+        e._archive_night_spectra()
         with h5py.File(self.run_dir / "spectra_late_01.h5", "w") as sidecar:
             sidecar["dark_scans/session"] = [1234567890123]
             sidecar["dark_scans/label"] = [b"late_covered"]

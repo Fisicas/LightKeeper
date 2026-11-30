@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6 import QtGui, QtWidgets as Q
+from . import UI_FONT
 
 # ---------------------------------------------------------------- tokens
 GROUND = "#15191e"      # window
@@ -28,13 +29,14 @@ LAMP_DIM = "#a77a33"
 RED, BLUE, VIOLET, GREEN, ORANGE = "#e5604f", "#5e93d1", "#9a86d8", "#4fb38a", "#f08a3c"
 SERIES = [LAMP, "#6fb7d9", "#c58ad6", "#7cc48f", "#e07a6a"]
 
-FONT = "Segoe UI"
+FONT = UI_FONT
 BASE_PT = 9.5
 
 STATE = {   # state -> (indicator colour, label)
     "DISCONNECTED": (TEXT3, "No spectrometer"), "IDLE": (TEXT2, "Connected"), "PREVIEW": (GREEN, "Live view, not recording"),
     "LAMP": (VIOLET, "Calibration acquisition"), "DARK": (VIOLET, "Acquiring background spectra"),
     "AWAIT_COVER": (LAMP, "Paused for a covered dark"),
+    "NIGHT_PROMPT": (LAMP, "Night spectrum decision"),
     "AWAIT_UNCOVER": (LAMP, "Uncover the input, then Continue"), "STANDBY": (BLUE, "Armed"),
     "RECORDING": (RED, "Recording"), "BURST": (ORANGE, "Recording a fast burst"),
     "POST_RUN": (LAMP, "Run finished, post-run darks needed"), "WAITING_DEVICE": (TEXT3, "Waiting for the spectrometer"),
@@ -135,8 +137,9 @@ def apply(app: Q.QApplication) -> None:
 
 
 def mpl_rc() -> dict:
-    return {"font.family": [FONT, "DejaVu Sans"], "font.size": 8.5, "text.color": TEXT, "axes.titlecolor": TEXT,
-            "axes.titlesize": 9.5, "axes.titleweight": "semibold", "axes.titlelocation": "left", "axes.titlepad": 6,
+    return {"font.family": list(dict.fromkeys((FONT, "DejaVu Sans"))), "font.size": 8.5, "text.color": TEXT, "axes.titlecolor": TEXT,
+            "axes.titlesize": 9.5, "axes.titleweight": "bold" if FONT == "DejaVu Sans" else "semibold",
+            "axes.titlelocation": "left", "axes.titlepad": 6,
             "axes.labelcolor": TEXT2, "axes.labelsize": 8.5, "axes.edgecolor": LINE, "axes.facecolor": SURFACE,
             "axes.spines.top": False, "axes.spines.right": False, "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.6,
             "xtick.color": TEXT2, "ytick.color": TEXT2, "xtick.labelsize": 8, "ytick.labelsize": 8,

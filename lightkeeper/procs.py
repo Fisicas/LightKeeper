@@ -39,9 +39,13 @@ BOOT_TIME_TOLERANCE_S = 30
 
 def app_home() -> Path:
     base = os.environ.get("LIGHTKEEPER_HOME")
+    if not base and sys.platform.startswith("linux"):
+        from .linux import xdg_dir
+        base = xdg_dir("XDG_STATE_HOME", ".local/state") / "lightkeeper"
     if not base:
         base = str(Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "LightKeeper")
     p = Path(base)
+    p.mkdir(mode=0o700, parents=True, exist_ok=True)
     for sub in ("recorders", "open_runs", "logs", "pending"):
         (p / sub).mkdir(parents=True, exist_ok=True)
     return p
@@ -113,9 +117,18 @@ def pid_alive(pid, *, started: str | None = None) -> bool:
         return True
     # a zombie child still answers kill(0); treat it as dead
     try:
-        st = Path(f"/proc/{pid}/stat").read_text().split()
-        return st[2] != "Z"
-    except Exception:
+        # The comm field in parentheses may itself contain spaces or parentheses.
+        st = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        if st[0] == "Z":
+            return False
+        if started and sys.platform.startswith("linux"):
+            from .linux import boot_time
+            boot = boot_time()
+            if boot is not None:
+                birth = boot + int(st[19]) / os.sysconf("SC_CLK_TCK")
+                return birth <= dt.datetime.fromisoformat(started).timestamp() + 1
+        return True
+    except (OSError, ValueError, IndexError):
         return True
 
 
@@ -298,7 +311,10 @@ def watchdog_clear(run_dir: Path) -> None:
 
 
 def windows_boot_time() -> float | None:
-    """Approximate Windows boot time in UTC epoch seconds using the system uptime."""
+    """UTC epoch seconds of this boot (historical name used by recorder journals)."""
+    if sys.platform.startswith("linux"):
+        from .linux import boot_time
+        return boot_time()
     if not IS_WIN:
         return None
     import ctypes
@@ -310,7 +326,10 @@ def windows_boot_time() -> float | None:
 
 @lru_cache(maxsize=1)
 def windows_boot_id() -> str | None:
-    """Identify the current Windows boot by its Kernel-General OS-start event."""
+    """Identify this boot from the OS (historical API name)."""
+    if sys.platform.startswith("linux"):
+        from .linux import boot_id
+        return boot_id()
     if not IS_WIN:
         return None
     from xml.etree import ElementTree
@@ -339,7 +358,7 @@ def recovery_deadline(state: dict) -> dt.datetime:
 def restart_phase_ok(state: dict) -> bool:
     return (state.get("phase") in WATCHDOG_RESTART_PHASES or
             bool(state.get("recovery_until_local") and state.get("phase") in
-                 ("POST_RUN", "ROLLOVER", "DARK", "AWAIT_COVER", "AWAIT_UNCOVER")))
+                 ("POST_RUN", "NIGHT_PROMPT", "ROLLOVER", "DARK", "AWAIT_COVER", "AWAIT_UNCOVER")))
 
 
 def _watchdog_reason(r: dict, now: dt.datetime, boot_time: float | None, boot_id: str | None = None) -> str | None:
@@ -378,7 +397,9 @@ def _watchdog_reason(r: dict, now: dt.datetime, boot_time: float | None, boot_id
         if allow is None and state is not None:
             meta = read_json(run_dir / "run_metadata.json") or {}
             allow = meta.get("plan", {}).get("auto_resume_logon", True) if meta.get("plan") else False
-        return "windows_restart" if allow is True else None
+        if allow is not True:
+            return None
+        return "linux_restart" if str(boot_id).startswith("linux:") else "windows_restart"
     return "watchdog"
 
 
@@ -440,6 +461,17 @@ _supervisor_lock = None
 def supervisor_lock(serial: str) -> bool:
     """One supervisor per spectrometer: a named mutex, which Windows releases however this process ends. Kept for life."""
     global _supervisor_lock
+    if sys.platform.startswith("linux"):
+        import fcntl
+        tag = hashlib.sha256(serial.encode()).hexdigest()[:24]
+        handle = (app_home() / f"supervisor_{tag}.lock").open("a")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            return False
+        _supervisor_lock = handle
+        return True
     if not IS_WIN:
         return True
     import ctypes
@@ -497,10 +529,14 @@ def _watchdog_xml(user_sid: str) -> str:
 def set_watchdog_task(on: bool) -> str:
     """Create or remove the scheduled task. Returns a note; a failure never touches the run. A test or portable home
     (LIGHTKEEPER_HOME) gets a task only when LIGHTKEEPER_WATCHDOG=1 asks for one."""
-    if not IS_WIN:
-        return "watchdog: not Windows, skipped"
     if os.environ.get("LIGHTKEEPER_HOME") and os.environ.get("LIGHTKEEPER_WATCHDOG") != "1":
         return "watchdog: skipped for this LIGHTKEEPER_HOME"
+    if sys.platform.startswith("linux"):
+        from .linux import set_watchdog
+        home = os.environ.get("LIGHTKEEPER_HOME")
+        return set_watchdog(on, entry_args("--watchdog", *(["--home", home] if home else [])))
+    if not IS_WIN:
+        return "watchdog: no scheduler for this platform"
     name = watchdog_task_name()
     kw = dict(capture_output=True, text=True, timeout=20, creationflags=0x08000000)
     try:

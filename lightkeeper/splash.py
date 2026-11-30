@@ -18,7 +18,7 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtSvg, QtWidgets as Q
 
-from . import APP_NAME, VERSION
+from . import APP_NAME, UI_FONT, VERSION
 from .icons import ICON_SVG, icon
 
 W, H = 720, 405
@@ -33,7 +33,7 @@ ROW_Y0, ROW_DY, MARK_X, TEXT_X, RIGHT_X = 204, 25, 271, 292, 680
 
 
 def _font(px: float, weight=QtGui.QFont.Weight.Normal) -> QtGui.QFont:
-    f = QtGui.QFont("Segoe UI"); f.setPixelSize(int(round(px))); f.setWeight(weight)
+    f = QtGui.QFont(UI_FONT); f.setPixelSize(int(round(px))); f.setWeight(weight)
     return f
 
 
@@ -187,14 +187,15 @@ def _load_libraries(splash: SplashScreen | None):
 def start(argv=None, use_splash: bool = True, on_ready=None):
     """Build and show everything; returns (app, window, splash). The caller runs app.exec()."""
     argv = sys.argv if argv is None else argv
-    try:
-        import ctypes
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LightKeeper.Window")
-    except Exception:
-        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LightKeeper.Window")
+        except OSError:
+            pass
     app = Q.QApplication.instance() or Q.QApplication(argv)
     app.setWindowIcon(icon())
-    if QtGui.QGuiApplication.platformName() == "offscreen":          # that platform sees no system fonts
+    if sys.platform == "win32" and QtGui.QGuiApplication.platformName() == "offscreen":
         fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
         for name in ("segoeui.ttf", "seguisb.ttf"):
             if (fonts / name).exists():

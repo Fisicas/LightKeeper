@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- At the overnight prompt, the recorder counts down 600 seconds for an operator to choose a covered dark. A decline or timeout saves raw spectra of the open optical path, including any outdoor light.
+- Store open-port scans in the HDF5 `night_spectra` group for later analysis. Run review, spectral ratios, exports and detector calibration exclude unattended optical measurements, including historical `night` records. The run summary lists the archived spectra separately.
+- Add Linux desktop support for acquisition, the simulator and run recovery. See the [Linux setup guide](docs/linux.md) for the Maya2000Pro and USB650.
+
 ## 0.5.0.dev1
 
 - Repeat a daily clock or solar schedule across a selected number of local dates, with numbered run folders and HDF5 filenames.

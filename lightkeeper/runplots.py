@@ -267,7 +267,8 @@ def export_run_figures(run_dir, meta, *, output_dir=None, files=None):
                              list(zip(time_edges, np.split(counts_per_s, cuts))), log_limits,
                              "Log-count-rate spectrogram", "log₁₀(counts/s)",
                              f"{corrected}. {floor_note}{missing_note}\n{clock_note} Color scale uses the 1st–99th percentiles above the floor.")
-    result.update(log10_counts_per_s=log_name, log_dark_source=dark_source, log_slots_without_matched_dark=int(missing.sum()),
+    result.update(log10_counts_per_s=log_name, log_dark_source=dark_source,
+                  log_slots_without_matched_dark=int(missing.sum()) if darks else len(us),
                   log_color_limits=list(log_limits), log_omits_terminal_channels=channels.start is not None,
                   log_pixels_below_floor=int(below_floor.sum()),
                   log_floor_rule="max(5 × matched single-scan dark SD, 2 × absolute pre/post dark shift) per channel when available")

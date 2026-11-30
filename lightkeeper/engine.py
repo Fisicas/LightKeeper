@@ -15,7 +15,7 @@ Run journal (0.2.0): run_state.json in the run folder is rewritten atomically at
 'resume' rebuilds a run from it (and run_metadata.json + the HDF5 files) after the recorder was stopped or crashed.
 Each resumed stretch of recording is a new 'segment' (column in the blocks table); gaps are logged in events.csv.
 Covered run darks use the whole integration ladder. An attended pause requires explicit cover and uncover confirmations.
-Uncovered low-light references are marked provisional and never used to identify hot pixels.
+Open-port night spectra are archived separately from covered detector darks.
 Two kinds of burst (0.3.13): at the slot's own integration time the slots simply go on and every frame is saved too (an inline
 raw window: no gap in 'blocks', no exposure command, no discarded frames); at another time, slots pause as before (_burst).
 """
@@ -41,7 +41,7 @@ import numpy as np
 
 from . import VERSION
 from . import background, clock, hotpix, runview
-from .devices import levels, open_by_serial, open_device
+from .devices import levels, open_by_serial, open_device, wavelength_digest
 from .locations import resolve_path
 from .procs import read_json, recovery_deadline, restart_phase_ok, write_json_atomic
 from .schedule import SETUP_FIELDS, RunPlan, burst_times, burst_us, dark_ladder_us, dark_scan_count, ladder_us, sun_events
@@ -65,10 +65,12 @@ GIL_SWITCH_S = 0.001              # how long the file thread can keep the frame 
 RAW_SUBMIT_FRAMES = 400           # hand frames to the file thread this often: one chunk at a time cost no frames in tests, 200 did
 WRITE_BACKLOG_BYTES = 512 * 2 ** 20   # acquisition pauses, logged, if the disk falls this far behind; rows are never dropped
 MAX_HOT_PIXEL_SCANS = 200         # scans kept in memory for the hot-pixel search of a long dark set
+NIGHT_PROMPT_S = 600
 
 
 JOURNAL_FIELDS = ("stop_req", "dark_pause_from", "dark_resume_int_us", "dark_target", "post_wait_ns", "post_uncover", "series_cancelled",
-                  "recovery_until_local", "next_day_dir", "next_day_plan", "night_window_reported")
+                  "recovery_until_local", "next_day_dir", "next_day_plan", "night_window_reported",
+                  "night_prompt_deadline", "night_answer")
 
 
 def _backoff_meta(plan, lv=None):
@@ -96,6 +98,10 @@ def despiked(y):
 
 
 def prevent_sleep(on: bool):
+    if sys.platform.startswith("linux"):
+        from .linux import prevent_sleep as inhibit
+        inhibit(on)
+        return
     try:
         ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | (0x00000001 if on else 0))
     except Exception:
@@ -103,6 +109,12 @@ def prevent_sleep(on: bool):
 
 
 def time_sync_status() -> str:
+    if sys.platform.startswith("linux"):
+        try:
+            r = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized"], capture_output=True, text=True, timeout=3)
+            return r.stdout.strip() if r.returncode == 0 else "Linux time service status unavailable"
+        except (OSError, subprocess.SubprocessError):
+            return "Linux time service status unavailable"
     try:
         r = subprocess.run(["w32tm", "/query", "/status"], capture_output=True, text=True, timeout=10)
         return (r.stdout + r.stderr).strip()
@@ -169,6 +181,10 @@ class Engine(threading.Thread):
                         self._advance_day()
                     else:
                         time.sleep(0.1)
+                elif self.state == "NIGHT_PROMPT":
+                    # The recorder owns the decision even when every window is closed.
+                    self._tick_post_run()
+                    time.sleep(0.05)
                 elif self.state in ("PREVIEW", "STANDBY", "POST_RUN", "AWAIT_UNCOVER"):
                     y = self._scan()
                     self.emit_scan(y)
@@ -228,12 +244,18 @@ class Engine(threading.Thread):
         except Exception:
             pass
         time.sleep(2.0)
+        replacement = None
         try:
-            self.dev = open_by_serial(*self.conn)
-            self.dev.set_int(us)
+            replacement = open_by_serial(*self.conn)
+            if sys.platform.startswith("linux") and not np.array_equal(replacement.wavelengths, self.dev.wavelengths):
+                raise RuntimeError("The reopened spectrometer has a different wavelength axis")
+            replacement.set_int(us)
+            self.dev = replacement
             msg = f"reopened {self.conn[0]} as device id {getattr(self.dev, 'device_id', '?')}"
             self.log("device_reopened", msg) if self.ctx else self.emit("log", text=msg)
         except Exception as e:
+            if replacement is not None:
+                replacement.close()
             self.emit("error", text=f"reopen failed: {e!r}")
 
     def _set_int(self, us, why="", log=True):
@@ -304,27 +326,34 @@ class Engine(threading.Thread):
             self.dev = None
             self.emit("error", text=f"connect failed: {e!r}  (close OceanView; only one program can hold the spectrometer)")
             self.set_state("DISCONNECTED"); return
-        self.conn = (self.dev.serial, edc, nlc); self.lv = dict(getattr(self.dev, 'levels', None) or levels())
-        self.emit("device", info=self.dev.info(), wavelengths=self.dev.wavelengths.copy())
-        self._emit_saved_hot()
-        self.set_state("IDLE", "connected")
+        self._device_connected(edc, nlc)
 
-    def _c_connect_serial(self, serial, edc=True, nlc=True, hint_id=None):
+    def _c_connect_serial(self, serial, edc=True, nlc=True, hint_id=None, backend=""):
         """Open by serial (the background recorder: device ids are per-process). Emits 'device' or 'connect_failed'."""
         if self.ctx is not None:   # a run owns the device; a late reconnect would drop it to IDLE
             self.log("connect_ignored", "connect requested while a run is active; ignored"); return
         if self.dev is not None:
             self._c_disconnect()
         try:
-            self.dev = open_by_serial(serial, edc, nlc, hint_id)
+            if backend:
+                self.dev = open_by_serial(serial, edc, nlc, hint_id, (backend,))
+            else:
+                self.dev = open_by_serial(serial, edc, nlc, hint_id)
             self.dev.set_corrections(edc, nlc)
             self.dev.set_int(100_000)
         except Exception as e:
             self.dev = None
             self.emit("connect_failed", text=f"{e!r}")
             self.set_state("DISCONNECTED"); return
-        self.conn = (self.dev.serial, edc, nlc); self.lv = dict(getattr(self.dev, 'levels', None) or levels())
-        self.emit("device", info=self.dev.info(), wavelengths=self.dev.wavelengths.copy())
+        self._device_connected(edc, nlc)
+
+    def _device_connected(self, edc, nlc):
+        info = self.dev.info()
+        self.conn = (self.dev.serial, edc, nlc)
+        if sys.platform.startswith("linux") and not self.dev.simulated:
+            self.conn += (None, (info["kind"],))
+        self.lv = dict(getattr(self.dev, "levels", None) or levels())
+        self.emit("device", info=info, wavelengths=self.dev.wavelengths.copy())
         self._emit_saved_hot()
         self.set_state("IDLE", "connected")
 
@@ -340,7 +369,7 @@ class Engine(threading.Thread):
                                   f"({hotpix.path_for(self.dev.serial)}); take a dark set to find them")
 
     def _c_disconnect(self):
-        if self.state in ("RECORDING", "BURST", "STANDBY", "POST_RUN", "AWAIT_UNCOVER"):
+        if self.ctx is not None:
             self.emit("error", text="stop the run before disconnecting"); return
         if self.dev is not None:
             self.dev.close(); self.dev = None
@@ -479,12 +508,20 @@ class Engine(threading.Thread):
         out = resolve_path(plan.out_dir_location if plan.out_dir_location is not None else plan.out_dir)
         if out is None:
             self.emit("error", text="The selected run folder is unavailable. Reconnect its drive or choose a folder."); return
+        if reserved_dir is not None and reserved_dir.parent != out:
+            if "relative_path" in (plan.out_dir_location or {}):
+                raise OSError("The data volume moved during the daily handoff; retrying with its current location")
+            out = reserved_dir.parent   # A legacy series may have been resumed from a relocated folder.
         plan.out_dir = str(out)
+        self.dev.set_corrections(plan.edc, plan.nlc)
+        info = self.dev.info()
+        if ((plan.device_backend and info["kind"] != plan.device_backend) or
+                (plan.device_axis_sha256 and wavelength_digest(self.dev.wavelengths) != plan.device_axis_sha256)):
+            self.emit("error", text="The recorder's backend or detector axis differs from the preview. Reconnect the spectrometer.")
+            return
         out.mkdir(parents=True, exist_ok=True)
         run_dir = reserved_dir or self._daily_dir(out, t_start, plan.label)
         run_dir.mkdir(parents=True, exist_ok=False)
-        self.dev.set_corrections(plan.edc, plan.nlc)
-        info = self.dev.info()
         lad = ladder_us(plan, self.dev.min_us, self.dev.max_us)
         dl = dark_ladder_us(plan, self.dev.min_us, self.dev.max_us)
         temp_src = getattr(self.dev, "temperature_source", "")
@@ -506,8 +543,8 @@ class Engine(threading.Thread):
                     backoff=_backoff_meta(plan, self.lv),
                     saturation_level_counts=self.lv['sat'], native_max_counts=info.get('native_max_counts'),
                     sd_storage=f'float32, mantissa rounded to {SD_MANTISSA_BITS} bits (relative error <= {2 ** -(SD_MANTISSA_BITS + 1):.1e})',
-                    exposure_timing_note="Maya2000Pro benchmark 2026-10-31: scan period = integration time (no dead time); "
-                                         "each scan timestamp is the host time at return = end of that exposure")
+                    exposure_timing_note="Each scan timestamp is the host time when its read returns. "
+                                         "Return intervals include device, transport and software overhead.")
         if plan.setup_photo:
             try:
                 src = Path(plan.setup_photo); dst = run_dir / f"setup_photo{src.suffix.lower()}"
@@ -556,7 +593,9 @@ class Engine(threading.Thread):
 
     def _c_pause_dark(self, folder=None):
         c = self.ctx
-        if not c or self.state not in ("RECORDING", "BURST", "STANDBY", "POST_RUN"):
+        if not c or self.state not in ("RECORDING", "BURST", "STANDBY", "POST_RUN", "NIGHT_PROMPT"):
+            return
+        if self.state == "NIGHT_PROMPT" and (folder or c.get("night_answer") != "cover_requested"):
             return
         if self.state == "BURST" and not c.get("raw"):
             # The separate-exposure burst drains commands inside its frame loop. Restore
@@ -565,7 +604,7 @@ class Engine(threading.Thread):
             return
         self._close_raw()
         c.pop("carry", None)
-        c["dark_pause_from"] = self.state
+        c["dark_pause_from"] = "POST_RUN" if self.state == "NIGHT_PROMPT" else self.state
         c["dark_resume_int_us"] = self.dev.int_us
         if folder:
             c["dark_target"] = str(folder)
@@ -586,7 +625,6 @@ class Engine(threading.Thread):
                 self.set_state("AWAIT_UNCOVER", "Uncover the input, then continue.")
             return
         if c.get("dark_pause_from") == "POST_RUN":
-            c.pop("dark_pause_from")
             self.set_state("POST_RUN")
             self._c_post_dark()
             return
@@ -615,7 +653,10 @@ class Engine(threading.Thread):
         now = now_local()
         if previous == "POST_RUN":
             self.set_state("POST_RUN", "post-run background pending")
-            self.emit("need_post_dark")
+            if c.get("night_prompt_deadline"):
+                self._tick_post_run()
+            else:
+                self.emit("need_post_dark")
         elif now >= c["t_stop"] or c["stop_req"]:
             self._end_recording()
         elif now < c["t_start"]:
@@ -657,7 +698,7 @@ class Engine(threading.Thread):
         self.ctx["recovery_until_local"] = (night_background_window(now_local())[1].isoformat()
                                              if plan.auto_background and plan.post_darks else None)
         self._save_state()
-        if self.state in ("POST_RUN", "ROLLOVER"):
+        if self.state in ("POST_RUN", "NIGHT_PROMPT", "ROLLOVER"):
             self.ctx.pop("next_day_dir", None)
             self.ctx.pop("next_day_plan", None)
             self._finalize("remaining acquisition days stopped by user"); return
@@ -677,7 +718,9 @@ class Engine(threading.Thread):
             return
         if self.ctx.get("post_wait_ns"):
             self.ctx["meta"]["post_darks_delay_min"] = round((wall_ns() - self.ctx["post_wait_ns"]) / 6e10, 1)
-        self.ctx["post_uncover"] = bool(self.ctx.get("next_plan"))
+        self.ctx["post_uncover"] = bool(self.ctx.get("next_plan") or self.ctx.get("night_answer") == "cover_requested")
+        # Keep the operator's cover guard in the journal until the capture establishes its own.
+        self.ctx.pop("dark_pause_from", None)
         try:
             self._dark_set("post")
         except Exception:
@@ -686,7 +729,7 @@ class Engine(threading.Thread):
             self.set_state("AWAIT_UNCOVER", "Covered dark acquisition failed. Uncover the input before continuing.")
             raise
         if self.ctx["post_uncover"]:
-            self.set_state("AWAIT_UNCOVER", "Post-run darks recorded. Uncover the input before arming the next day.")
+            self.set_state("AWAIT_UNCOVER", "Covered dark saved. Restore the fiber and confirm the input is open.")
         else:
             self._finalize("post-run darks recorded")
 
@@ -780,7 +823,8 @@ class Engine(threading.Thread):
 
     def _load_darks(self, run_dir: Path, sets: list) -> dict:
         """Mean dark per integration time from the most recent COMPLETE dark session in the run's HDF5 files."""
-        done = [d for d in sets if d.get("complete") and d.get("label") != "night"]
+        done = [d for d in sets if d.get("complete") and d.get("label") in ("pre", "manual", "post", "late_covered")
+                and d.get("covered", True) and d.get("use_for_background", True)]
         if not done:
             return {}
         sid = done[-1]["session"]; acc: dict[int, list] = {}
@@ -789,7 +833,8 @@ class Engine(threading.Thread):
                 with h5py.File(f, "r") as h:
                     if "dark_scans" not in h:
                         continue
-                    g = h["dark_scans"]; s = g["session"][:]; m = s == sid
+                    g = h["dark_scans"]
+                    m = (g["session"][:] == sid) & (g["label"].asstr()[:] == done[-1]["label"])
                     if m.any():
                         us = g["int_us"][:][m]; sp = g["spectrum"][np.where(m)[0]]
                         for u, y in zip(us, sp):
@@ -836,9 +881,13 @@ class Engine(threading.Thread):
             self.emit("resume_refused", text=f"Device serial {info.get('serial')} differs from the run's "
                                             f"{meta.get('device', {}).get('serial')}")
             return
-        if source == "windows_restart":
+        if ((plan.device_backend and info["kind"] != plan.device_backend) or
+                (plan.device_axis_sha256 and wavelength_digest(self.dev.wavelengths) != plan.device_axis_sha256)):
+            self.emit("resume_refused", text="The spectrometer backend or detector axis differs from this run.")
+            return
+        if source in ("windows_restart", "linux_restart"):
             if not plan.auto_resume_logon or not restart_phase_ok(st):
-                self.emit("resume_refused", text="The run is not set to resume after a Windows restart."); return
+                self.emit("resume_refused", text="The run is not set to resume after an operating system restart."); return
             if now_local() >= recovery_deadline(st):
                 self.emit("resume_refused", text="The scheduled stop passed before the spectrometer became available."); return
         # Requeue any finished day whose report was interrupted by a crash. Only follow
@@ -905,6 +954,11 @@ class Engine(threading.Thread):
         resume_us = st.get("dark_resume_int_us") if st.get("dark_pause_from") else None
         self._set_int(int(resume_us or st.get("int_us") or plan.int_ms * 1000), "resume")
         phase = st.get("phase")
+        # The HDF5 set can be durable before the recorder has forwarded its desktop notification.
+        for record in reversed(self.ctx["dark_sets"]):
+            if record.get("label") == "night" and record.get("complete") and record.get("end_local"):
+                self._notify_night_saved(record)
+                break
         if phase == "ROLLOVER" and st.get("next_day_plan"):
             self.set_state("ROLLOVER", "Resuming transition to the next acquisition day")
             return
@@ -915,7 +969,7 @@ class Engine(threading.Thread):
                 self.set_state("AWAIT_UNCOVER", "Post-run dark interrupted; uncover to return to the background prompt")
                 return
             self.ctx.pop("dark_pause_from", None)
-            self.set_state("AWAIT_UNCOVER", "Confirm the input is uncovered before arming the next day")
+            self.set_state("AWAIT_UNCOVER", "Restore the fiber and confirm the input is open.")
             return
         if st.get("dark_pause_from"):
             if st.get("dark_target"):
@@ -923,6 +977,12 @@ class Engine(threading.Thread):
                 phase = "AWAIT_UNCOVER"
             paused = "AWAIT_COVER" if phase == "AWAIT_COVER" else "AWAIT_UNCOVER"
             self.set_state(paused, "Recording is paused; confirm the input position before continuing")
+            return
+        if st.get("night_prompt_deadline") and self.ctx["uncovered"]:
+            # Re-use the journaled deadline/decision. An interrupted raw set may be retried
+            # within the window, and a fully written set is recognized before starting another.
+            self.set_state("POST_RUN", "Resuming the nighttime spectrum decision")
+            self._tick_post_run()
             return
         if phase == "DARK" and not self.ctx["uncovered"] and not st.get("pre_done") and plan.pre_darks:
             self.ctx["dark_pause_from"] = "STANDBY"
@@ -951,12 +1011,10 @@ class Engine(threading.Thread):
             self._begin_recording()
 
     # ---------------------------------------------------------------- darks
-    def _try_night_background(self):
-        """An uncovered count-domain test. Caller owns the local midnight window and retries."""
+    def _sky_is_dim(self):
+        """Screen just the optional early USB650 opportunity; midnight spectra accept any light level."""
         c = self.ctx
         if not c or self.state != "POST_RUN":
-            return False
-        if any(s.get("complete") and s["label"] in ("night", "post", "manual") for s in c["dark_sets"]):
             return False
         restore = self.dev.int_us
         longest = max(c["dark_ladder"])
@@ -964,68 +1022,54 @@ class Engine(threading.Thread):
         native_max = self.dev.max_counts
         short = None
         covered = self.darks if any(s.get("complete") and s["label"] != "night" for s in c["dark_sets"]) else {}
-        gate = dict(window_nm=list(AE_WINDOW_NM), percentile=99.5, running_minimum_channels=3,
-                    fraction_native_max=background.LOW_FRACTION, limit_counts=native_max * background.LOW_FRACTION,
-                    saturated_at_counts=self.lv["sat"], native_max_counts=native_max, probe_frames=background.PROBE_FRAMES,
-                    probe_p995_counts=[], exposure_checks={})
         try:
             if any(u not in covered for u in c["dark_ladder"]) and longest >= 2 * self.dev.min_us:
-                short_us = self._set_int(self.dev.min_us, "night screening baseline", log=False)
+                self._set_int(self.dev.min_us, "night screening baseline", log=False)
                 short = np.mean([self._scan() for _ in range(background.PROBE_FRAMES)], axis=0)
-                gate["short_reference_us"] = short_us
-
-            def check(y, us):
-                reference = covered.get(us)
-                method = "same-run matched covered dark"
-                if reference is None:
-                    reference = short
-                    method = "fresh minimum-exposure spectrum" if short is not None else "raw counts"
-                level = background.screen_counts(y, reference, mask, native_max, self.lv["sat"])
-                check_info = gate["exposure_checks"].setdefault(us, dict(reference=method, max_p995_counts=level))
-                check_info["max_p995_counts"] = max(check_info["max_p995_counts"], level)
-                return level
 
             got = self._set_int(longest, "night screening probe", log=False)
             for _ in range(background.PROBE_FRAMES):
-                gate["probe_p995_counts"].append(check(self._scan(), got))
-            self._dark_set("night", check=check, screening=gate)
+                background.screen_counts(self._scan(), covered.get(got, short), mask, native_max, self.lv["sat"])
+            return True
         except background.BrightBackground as exc:
             self.log("night_background_rejected", str(exc))
             return False
         finally:
-            try:
-                self._set_int(restore, "restore after night screening", log=False)
-            finally:
-                if self.state == "DARK":
-                    self.set_state("POST_RUN", "nighttime background screening finished")
-        record = c["dark_sets"][-1]
-        when, model = record["end_local"], self.dev.model
-        text = f"Automated uncovered background recorded at {when} on {model}."
-        if "maya" in model.casefold():
-            text += " Apartment lighting reflected from trees may contribute. Cover the port for a detector dark."
-        else:
-            text += " Sky light may contribute. A covered-port dark can be added later."
-        notice = dict(text=text, acquired_local=when, session=record["session"], model=model,
-                      provisional=True, dir=str(c["dir"]))
-        c["meta"]["background_notification"] = notice
-        self._save_meta()
-        self.log("night_background_recorded", text)
-        self.emit("background_notification", **notice)
-        return True
+            self._set_int(restore, "restore after night screening", log=False)
 
-    def _dark_set(self, label, check=None, screening=None):
+    def _archive_night_spectra(self):
+        self._dark_set("night")
+        self._notify_night_saved(self.ctx["dark_sets"][-1])
+
+    def _notify_night_saved(self, record):
+        c = self.ctx
+        when, model = record["end_local"], self.dev.model
+        text = (f"Raw open-port night spectra saved at {when} on {model} for later analysis. "
+                "Outdoor lighting may contribute. A covered dark can be added later.")
+        notice = dict(text=text, acquired_local=when, session=record["session"], model=model,
+                      covered=False, use_for_background=False, dir=str(c["dir"]))
+        if c["meta"].get("background_notification") != notice:
+            c["meta"]["background_notification"] = notice
+            self._save_meta()
+            self.log("night_background_recorded", text)
+        self.emit("background_notification", **notice)
+
+    def _dark_set(self, label):
         c = self.ctx
         c["dark_session"] += 1
         sid = c["dark_session"]
         covered = label != "night"
-        record = dict(session=sid, label=label, covered=covered, provisional=not covered,
-                      complete=False, start_local=iso_local(wall_ns()))
-        if screening is not None:
-            record["screening"] = screening
+        table = "dark_scans" if covered else "night_spectra"
+        record = dict(session=sid, label=label, covered=covered, use_for_background=covered,
+                      hdf5_group=table, complete=False, start_local=iso_local(wall_ns()))
+        if not covered:
+            record.update(purpose="open_port_spectrum", port_state="presumed_open", consent=c.get("night_answer"),
+                          prompt_deadline=c.get("night_prompt_deadline"))
         c["dark_sets"].append(record)
         restore = self.dev.int_us
         lad = c.get("dark_ladder") or c["ladder"]
-        self.set_state("DARK", f"{label} reference: {len(lad)} integration times")
+        description = f"{label} dark" if covered else "raw open-port night spectra"
+        self.set_state("DARK", f"{description}: {len(lad)} integration times")
         self.log("dark_start", f"session {sid} ({label}); integration times {[u / 1000 for u in lad]} ms")
         previous_mode = self.dev.mode if self.dev.simulated else None
         if self.dev.simulated and covered:
@@ -1041,16 +1085,14 @@ class Engine(threading.Thread):
                 for _ in range(n):
                     y = self._scan()
                     returned_ns = wall_ns()
-                    if check is not None:
-                        check(y, got)
                     done += 1
                     acc = acc + y
                     if covered and us == max(lad) and len(longest) < MAX_HOT_PIXEL_SCANS:
                         longest.append(y)
-                    c["writer"].add("dark_scans", dict(t_wall_ns=np.int64(returned_ns), int_us=np.int32(got),
-                                                       session=np.int32(sid), label=label, spectrum=y.astype(np.float32)))
+                    c["writer"].add(table, dict(t_wall_ns=np.int64(returned_ns), int_us=np.int32(got),
+                                                session=np.int32(sid), label=label, spectrum=y.astype(np.float32)))
                     self.emit_scan(y)
-                    self.emit("progress", what=f"{label} reference {got / 1000:g} ms", frac=done / total)
+                    self.emit("progress", what=f"{description} {got / 1000:g} ms", frac=done / total)
                     if done % RAW_SUBMIT_FRAMES == 0:
                         c["writer"].submit()
                 means[got] = acc / n
@@ -1306,7 +1348,7 @@ class Engine(threading.Thread):
                 return
             r = dict(r, when=when, local=iso_local(wall_ns()))
             c["meta"].setdefault("clock_checks", []).append(r)
-            w32 = clock.w32time_running(str(c["meta"].get("time_sync_status", "")))
+            w32 = sys.platform != "win32" or clock.w32time_running(str(c["meta"].get("time_sync_status", "")))
             if r["ok"]:
                 c["meta"].update(clock_offset_s=r["offset_s"], clock_rtt_s=r["rtt_s"])
                 self.log("clock_check", f"{when}: offset {r['offset_s']:+.3f} s, rtt {r['rtt_s']:.3f} s ({r['server']})")
@@ -1328,10 +1370,24 @@ class Engine(threading.Thread):
         (c["dir"] / "run_metadata.json").write_text(json.dumps(c["meta"], indent=1, default=str))
         if c["plan"].post_darks:
             c.setdefault("post_wait_ns", wall_ns())
-            self.set_state("POST_RUN", "Recording finished. Choose Take covered dark to pause background checks.")
+            self.set_state("POST_RUN", "Recording finished. A covered detector dark can be taken now.")
             self.emit("need_post_dark")
         else:
             self._finalize("post-run darks not planned")
+
+    def _c_night_decision(self, folder, deadline, cover):
+        c = self.ctx
+        if (not c or self.state != "NIGHT_PROMPT" or type(cover) is not bool
+                or folder != str(c["dir"]) or deadline != c.get("night_prompt_deadline")):
+            return
+        if now_local().timestamp() < deadline:
+            if cover:
+                c["night_answer"] = "cover_requested"
+                self._c_pause_dark()
+                return
+            c["night_answer"] = "declined"
+            self._save_state()
+        self._tick_post_run()
 
     def _tick_post_run(self):
         c = self.ctx
@@ -1349,35 +1405,77 @@ class Engine(threading.Thread):
         model = str(c["meta"]["device"].get("model", "")).upper().replace(" ", "").replace("-", "")
         early = plan.early_sky_background and "USB650" in model
         earliest = min(begin.timestamp(), ended.timestamp() + 60) if early else begin.timestamp()
-        if now < earliest:
+        if now < earliest and not c.get("night_prompt_deadline"):
             return
         # A completed manual run dark satisfies the fallback; pre-run darks still get a post-run check.
         if any(d.get("complete") and d["label"] in ("manual", "post", "night") for d in c["dark_sets"]):
             self._finalize("existing background retained"); return
         if now >= end.timestamp():
             if not c.get("night_window_reported"):
-                self.log("background_window_missed", "No qualifying night background; covered dark requested")
+                self.log("background_window_missed", "Night capture window ended without a complete set")
                 self.emit("background_missed", dir=str(c["dir"]))
                 c["night_window_reported"] = True
                 self._save_state()
             if next_plan:
                 self._finalize("night background unavailable")
+            elif self.state == "NIGHT_PROMPT":
+                self.set_state("POST_RUN", "Night capture window ended. A covered dark can be added.")
             return
-        # The full dark ladder excludes the probe and the exposure-settling frames on restoration.
-        longest = max(c["dark_ladder"])
-        probe_frames = background.PROBE_FRAMES + DISCARD
-        extra_us = probe_frames * (longest + self.dev.min_us) + 2 * DISCARD * self.dev.int_us
-        duration = dark_session_seconds(c["dark_ladder"], plan.dark_s_per_int) + extra_us / 1e6
-        if min(end.timestamp(), next_start - 60) - now <= duration or now < c.get("next_probe_at", 0):
+        duration = dark_session_seconds(c["dark_ladder"], plan.dark_s_per_int) + DISCARD * self.dev.int_us / 1e6
+        latest = min(end.timestamp(), next_start - 60) - duration
+        if now >= latest:
             return
-        c["next_probe_at"] = now + 300
-        if self._try_night_background():
-            self._finalize("automated night background recorded")
+        deadline = c.get("night_prompt_deadline")
+        if deadline is None:
+            if now + NIGHT_PROMPT_S >= latest:
+                return
+            if now < begin.timestamp():  # Optional early sky capture only.
+                if now < c.get("next_probe_at", 0):
+                    return
+                c["next_probe_at"] = now + 300
+                if not self._sky_is_dim():
+                    return
+            deadline = now_local().timestamp() + NIGHT_PROMPT_S
+            c["night_prompt_deadline"] = deadline
+        if now < deadline and c.get("night_answer") is None:
+            if self.state != "NIGHT_PROMPT":
+                self.set_state("NIGHT_PROMPT", "Awaiting the nighttime spectrum decision")
+                self.emit("night_prompt", dir=str(c["dir"]), deadline=deadline)
+            return
+        if now < c.get("retry_night_at", 0):
+            return
+        if c.get("night_answer") == "cover_requested":
+            # The attended path only returns here after an explicit uncover confirmation.
+            c["night_answer"] = "cover_cancelled"
+        c.setdefault("night_answer", "timeout")
+        self.set_state("POST_RUN", "Saving raw night spectra with the port open")
+        try:
+            self._archive_night_spectra()
+        except Exception as exc:
+            c["retry_night_at"] = now + 60
+            self.set_state("POST_RUN", "Raw night acquisition failed; retrying within the capture window")
+            self.log("night_capture_failed", repr(exc))
+            self.emit("error", text=f"Raw night capture failed: {exc}")
+            return
+        self._finalize("raw open-port night spectra archived")
 
     def _advance_day(self):
         """The predecessor stays recoverable until the successor's journal exists on disk."""
         c = self.ctx
         next_plan = RunPlan.from_dict(c["next_day_plan"])
+        location = next_plan.out_dir_location or {}
+        if "relative_path" in location:
+            root = resolve_path(location)
+            if root is None:
+                raise OSError("The series data volume is unavailable")
+            predecessor = root / c["dir"].name
+            if predecessor != c["dir"]:
+                journal = read_json(predecessor / "run_state.json") or {}
+                if (journal.get("series_id") != next_plan.series_id or journal.get("phase") != "ROLLOVER"
+                        or journal.get("next_day_dir") != c["next_day_dir"]
+                        or journal.get("serial") != c["meta"]["device"]["serial"]):
+                    raise OSError("The remounted data volume has no matching predecessor journal")
+                c["dir"] = predecessor
         folder = c["dir"].parent / c["next_day_dir"]
         if folder.parent != c["dir"].parent or folder.name == c["dir"].name:
             raise ValueError("Invalid next acquisition folder in run journal")

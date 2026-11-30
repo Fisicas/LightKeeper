@@ -3,5 +3,8 @@
 Sibling of GammaKeeper. Records raw spectra on a fixed time grid with scheduled fast bursts, pre-/post-run dark sets
 over the whole integration-time ladder, and emission-line wavelength calibration against bundled NIST ASD line lists.
 """
+import sys
+
 APP_NAME = "LightKeeper"
-VERSION = "0.5.0.dev1"
+VERSION = "0.5.0"
+UI_FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"

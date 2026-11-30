@@ -163,7 +163,7 @@ class FileWorker:
 
 
 class Writer:
-    """Tables: 'blocks' (one row per slot), 'dark_scans', 'burst'. Files rotate every rotate_min minutes (local clock).
+    """Tables: 'blocks' (one row per slot), 'dark_scans', 'night_spectra', 'burst'. Rotation follows local time.
 
     The acquisition thread only collects rows; a file thread writes them. An ordinary write stores whole chunks and holds
     back the rest, because a compressed chunk that grows is rewritten elsewhere and its old space is never reused (10-30 %
@@ -215,7 +215,7 @@ class Writer:
         for fn in list(self.files):
             try:
                 with h5py.File(fn, "a") as f:
-                    for t in ("blocks", "dark_scans", "burst"):
+                    for t in ("blocks", "dark_scans", "night_spectra", "burst"):
                         if t not in f:
                             continue
                         lens = {k: f[t][k].shape[0] for k in f[t]}
@@ -371,6 +371,9 @@ class Writer:
                 return 0
             self.attempt[(str(path), table)] = n0
             g = f.require_group(table)                   # only now: readers expect a table that exists to hold rows
+            if table == "night_spectra" and "use_for_background" not in g.attrs:
+                g.attrs.update(covered=False, port_state="presumed_open", use_for_background=False,
+                               description="Raw open-port spectra in detector counts; outside light may be present.")
             for key in rr[0]:
                 v0 = np.asarray(rr[0][key])
                 if v0.dtype.kind in "US":

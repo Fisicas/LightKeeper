@@ -45,7 +45,7 @@ from .schedule import (SETUP_FIELDS, DEFAULT_LADDER_MS, DEFAULT_OUT_DIR, DEFAULT
                        first_day_label, following_day, next_label, old_default_times, solar_day, sun_events)
 from .storage import LOCAL_TZ, local_dt  # noqa: E402
 
-from . import display, hotpix, runview, theme, weather  # noqa: E402
+from . import display, hotpix, night_prompt, runview, theme, weather  # noqa: E402
 from .theme import BLUE, GREEN, LAMP, LINE, ORANGE, RED, SURFACE, TEXT, TEXT2, TEXT3, VIOLET  # noqa: E402
 
 # legacy colour names used by the drawing code, mapped onto the theme tokens
@@ -54,7 +54,7 @@ STYLESHEET = theme.STYLESHEET
 STATE = theme.STATE
 matplotlib.rcParams.update(theme.mpl_rc())
 LIVE_START_MS = 100       # live view on opening: fixed integration, one scan per update (no averaging)
-RUN_STATES = ("DARK", "AWAIT_COVER", "AWAIT_UNCOVER", "STANDBY", "RECORDING", "BURST", "POST_RUN", "ROLLOVER", "WAITING_DEVICE")
+RUN_STATES = ("DARK", "AWAIT_COVER", "AWAIT_UNCOVER", "STANDBY", "RECORDING", "BURST", "POST_RUN", "NIGHT_PROMPT", "ROLLOVER", "WAITING_DEVICE")
 RECENT_CMAP = matplotlib.colors.LinearSegmentedColormap.from_list("lk_recent", ["#3d4652", "#8c7448", LAMP])
 THOUSANDS = matplotlib.ticker.FuncFormatter(lambda v, _: f"{v:,.0f}")
 
@@ -318,6 +318,8 @@ class Window(Q.QMainWindow):
         self._dialog = False; self._last_live = 0; self._scan_new = False
         self._prompt_detail = ""
         self._post_deferred = False
+        self._night_offer = None
+        self._night_manual = False
         self._dark_prompt_timer = QtCore.QTimer(self)
         self._dark_prompt_timer.setSingleShot(True)
         self._dark_prompt_timer.timeout.connect(self._show_dark_prompt)
@@ -539,15 +541,19 @@ class Window(Q.QMainWindow):
         self.btn_setup.clicked.connect(lambda: self._set_setup_visible(not self.setup.isVisible())); top.addWidget(self.btn_setup)
         more = Q.QToolButton(); more.setText("More"); more.setObjectName("flat"); more.setPopupMode(Q.QToolButton.ToolButtonPopupMode.InstantPopup)
         m = Q.QMenu(more)
-        self.a_open_run = m.addAction("Open run folder", lambda: self.run_dir and os.startfile(self.run_dir))
+        self.a_open_run = m.addAction("Open run folder", lambda: self.run_dir and
+                                      QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.run_dir))))
         m.addAction("Resume an unfinished run…", self._resume_dialog)
         m.addAction("Open a recorded run (read-only)…", self._open_recorded_run)
         self.a_late_dark = m.addAction("Add covered dark to a finished run…", self._add_late_dark)
         m.addAction("Fetch weather for a run…", self._weather_dialog)
-        m.addAction("Open CzernyScope…", self._open_spectrometer_live)
+        if (sys.platform == "win32" or importlib.util.find_spec("spectrometer_app") or os.environ.get("SPECTROMETER_LIVE_SOURCE") or
+                self.settings.value("spectrometer_live_source", "")):
+            m.addAction("Open CzernyScope…", self._open_spectrometer_live)
         self.a_close_rec = m.addAction("Close the recorded run", self._close_recorded_run); self.a_close_rec.setEnabled(False)
         m.addSeparator()
-        m.addAction("Open log folder", lambda: os.startfile(str(app_home() / "logs")))
+        m.addAction("Open log folder", lambda: QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl.fromLocalFile(str(app_home() / "logs"))))
         m.addAction("About LightKeeper", self._about)
         more.setMenu(m); top.addWidget(more)
         fs = Q.QPushButton("Full screen"); fs.setObjectName("flat"); fs.setToolTip("F11"); fs.clicked.connect(self._toggle_full); top.addWidget(fs)
@@ -782,13 +788,13 @@ class Window(Q.QMainWindow):
         self.cb_pre = Q.QCheckBox("Before"); self.cb_post = Q.QCheckBox("After")
         self.cb_pre.setChecked(True); self.cb_post.setChecked(True)
         f.addRow("Dark sets", hbox(self.cb_pre, self.cb_post, stretch_first=False))
-        self.cb_background = Q.QCheckBox("Try a midnight background")
+        self.cb_background = Q.QCheckBox("Collect a midnight spectrum")
         self.cb_background.setChecked(True)
-        self.cb_background.setToolTip("If a covered dark is deferred, the recorder can sample low light near local midnight. "
-                                      "The open-port spectrum is saved as an ambient background.")
+        self.cb_background.setToolTip("Near local midnight you have 600 seconds to choose a covered detector dark. "
+                                      "If unattended, the recorder saves the raw open-port spectrum for later analysis only.")
         self.cb_post.toggled.connect(self.cb_background.setEnabled)
         f.addRow("", self.cb_background)
-        self.cb_sky_background = Q.QCheckBox("Allow an earlier sky background")
+        self.cb_sky_background = Q.QCheckBox("Allow an earlier sky spectrum")
         self.cb_sky_background.setToolTip("For a sky-facing USB650, begin checking for low light after recording ends. "
                                           "Leave this off to reserve the evening for manual collection.")
         f.addRow("", self.cb_sky_background)
@@ -816,8 +822,8 @@ class Window(Q.QMainWindow):
         for w_ in (self.lat, self.lon):
             w_.valueChanged.connect(lambda *_: (self._show_site(), self._site_changed()))
         self._show_site()
-        self.cb_logon = Q.QCheckBox("Resume after a Windows restart"); self.cb_logon.setChecked(True)
-        self.cb_logon.setToolTip("At the next logon. A per-run entry in HKCU\\...\\Run, removed when the run closes or is interrupted on purpose.")
+        self.cb_logon = Q.QCheckBox("Resume after restart and sign-in"); self.cb_logon.setChecked(True)
+        self.cb_logon.setToolTip("At the next desktop sign-in, resume an eligible interrupted run from its journal.")
         f.addRow("", self.cb_logon)
         self.cb_weather = Q.QCheckBox("Fetch public weather after a run closes")
         self.cb_weather.setToolTip("Writes weather_vNN.json beside the run, after recording, so it cannot affect an acquisition. This "
@@ -1334,7 +1340,7 @@ class Window(Q.QMainWindow):
         self.cal_darks = {}; self._cal_saved = False
         self.cal_int.valueChanged.connect(lambda *_: self._cal_steps())
         self.lamp_combo.currentIndexChanged.connect(lambda *_: (self.cal.pop("lamp", None), setattr(self, "cal_result", None), self._cal_steps()))
-        self.cal_text = Q.QPlainTextEdit(); self.cal_text.setReadOnly(True); self.cal_text.setStyleSheet("font-family: Consolas; font-size: 9pt;")
+        self.cal_text = Q.QPlainTextEdit(); self.cal_text.setReadOnly(True); self.cal_text.setStyleSheet("font-family: Consolas, monospace; font-size: 9pt;")
         l.addWidget(self.cal_text, 1)
         h.addWidget(p)
         v = Q.QVBoxLayout(); self.c_cal = Canvas(2, 1, [2.2, 1], sharex=True)
@@ -1370,13 +1376,13 @@ class Window(Q.QMainWindow):
                 b.setObjectName(want); b.style().unpolish(b); b.style().polish(b)
 
     def _tab_events(self):
-        self.log_box = Q.QPlainTextEdit(); self.log_box.setReadOnly(True); self.log_box.setStyleSheet("font-family: Consolas; font-size: 9pt;")
+        self.log_box = Q.QPlainTextEdit(); self.log_box.setReadOnly(True); self.log_box.setStyleSheet("font-family: Consolas, monospace; font-size: 9pt;")
         self.tabs.addTab(self.log_box, "Log")
 
     # =================================================================== state & controls
     def _reset_day_display(self):
         self.slots.clear(); self.spectra.clear(); self.spec_stride = 1; self._slot_count = 0
-        self.darks = {}; self._update_mask()
+        self.darks = {}; self.hot = None; self._update_mask()
         self.n_bursts = 0; self._next_burst = ""; self._scrub_t = None; self._wf_shown = None
         for metric in self.m.values():
             metric.setText("–")
@@ -1401,6 +1407,12 @@ class Window(Q.QMainWindow):
         if prev != s:
             self._dark_prompt_timer.stop()
             self.dark_prompt.hide()
+        if s != "NIGHT_PROMPT":
+            self._night_offer = None
+        if prev == "NIGHT_PROMPT" and s == "AWAIT_COVER":
+            self._night_manual = True
+        elif s not in ("AWAIT_COVER", "POST_RUN", "DARK", "AWAIT_UNCOVER"):
+            self._night_manual = False
         col, txt = STATE.get(s, (TEXT3, s.title()))
         self.state_lbl.setText(f"<span style='color:{col}; font-size:13pt'>●</span>&nbsp;&nbsp;{txt}")
         run_active = s in RUN_STATES or self.link is not None
@@ -1849,10 +1861,10 @@ class Window(Q.QMainWindow):
         if plan.run_days > 1:
             txt += (f"\n{plan.run_days} consecutive local dates, one folder per day. "
                     f"Next label: {next_label(plan.label)}.")
-        if plan.early_sky_background:
-            txt += "\nThe sky-facing USB650 may take an open-port background once the low-light check passes after recording."
-        elif plan.auto_background:
-            txt += "\nIf you defer the post-run dark, the recorder can try an open-port background near midnight."
+        if plan.auto_background:
+            when = "after recording for the sky-facing USB650" if plan.early_sky_background else "near local midnight"
+            txt += (f"\nIf you defer the post-run dark, a 600-second prompt appears {when}. "
+                    "An unattended open-port spectrum is archived for later analysis only.")
         checks = self._preflight(plan, e)
         sym = {"ok": "✔", "warn": "⚠", "bad": "✖"}
         txt += "\n\nPre-flight checks\n" + "\n".join(f"{sym[lv]}  {t}" for lv, t in checks)
@@ -1870,6 +1882,10 @@ class Window(Q.QMainWindow):
         if not serial:
             Q.QMessageBox.warning(self, APP_NAME, "The spectrometer's serial number is unknown; connect it first."); return
         dev_id = self.dev_combo.currentData()
+        if sys.platform.startswith("linux") and dev_id != SIM_ID:
+            from .devices import wavelength_digest
+            plan.device_backend = self.info["kind"]
+            plan.device_axis_sha256 = wavelength_digest(self.wl_dev)
         self.slots.clear(); self.spectra.clear(); self.spec_stride = 1; self._slot_count = 0; self.n_bursts = 0
         if not plan.start_now:          # freeze what was confirmed: the recorder must not re-resolve a sun event later
             plan.resolved_start_local = e["start"].isoformat()
@@ -1947,34 +1963,43 @@ class Window(Q.QMainWindow):
             if self._supports_dark_pause():
                 text = "Recording has finished. Take a covered dark for this day?"
                 if (self.run_plan or {}).get("early_sky_background"):
-                    text += " The sky-facing USB650 is checking for low light."
+                    text += " Choose Later to allow the sky-facing USB650's night-spectrum prompt after recording."
                 elif (self.run_plan or {}).get("auto_background"):
-                    text += " Choose Later to allow the low-light check near local midnight."
+                    text += " Choose Later for the covered-dark or raw-spectrum decision near midnight."
                 confirm = "Take covered dark…"
             else:
                 text = "Recording has finished. Cover the input completely, then record the post-run dark set."
                 confirm = "Record covered dark"
+        elif state == "NIGHT_PROMPT" and self._night_offer:
+            remaining = night_prompt.seconds_remaining(self._night_offer["deadline"])
+            if not remaining:
+                self.dark_prompt.hide()
+                return
+            text, confirm = night_prompt.question(remaining), night_prompt.YES
         elif state == "AWAIT_COVER":
-            text = "Recorder paused. Cover the input completely and keep it covered during acquisition."
+            text = night_prompt.COVER if self._night_manual else "Recorder paused. Fully cover the input before recording the dark."
             if self._prompt_detail:
                 text += "\n" + self._prompt_detail
-            confirm = "Port covered — record"
+            confirm = night_prompt.COVERED if self._night_manual else "Port covered — record"
         elif state == "AWAIT_UNCOVER":
-            text = "Remove the cover without moving the fiber or diffuser, then confirm to continue."
-            confirm = "Port uncovered — continue"
+            text = night_prompt.RESTORE if self._night_manual else "Uncover the input and restore the measurement geometry, then continue."
+            confirm = night_prompt.RESTORED if self._night_manual else "Port uncovered — continue"
         else:
             return
         self.dark_prompt_text.setText(text)
         self.btn_dark_confirm.setText(confirm)
         self.btn_dark_later.setVisible(state == "POST_RUN")
         self.btn_dark_skip.setVisible(state != "AWAIT_UNCOVER")
-        self.btn_dark_skip.setText("Skip this background" if state == "POST_RUN" else "Port uncovered — cancel")
+        self.btn_dark_skip.setText(night_prompt.NO if state == "NIGHT_PROMPT" else
+                                   "Skip this background" if state == "POST_RUN" else "Fiber restored — cancel")
         self.dark_prompt.show()
-        if self.auto_confirm:
+        if self.auto_confirm and state != "NIGHT_PROMPT" and not self._night_manual and self.info.get("kind") == "SIMULATED":
             self._confirm_run_dark()
 
     def _confirm_run_dark(self):
-        if self.state == "POST_RUN":
+        if self.state == "NIGHT_PROMPT":
+            self._answer_night_prompt(True)
+        elif self.state == "POST_RUN":
             self._cmd("pause_dark" if self._supports_dark_pause() else "post_dark")
         elif self.state == "AWAIT_COVER":
             self._cmd("collect_dark")
@@ -1982,10 +2007,19 @@ class Window(Q.QMainWindow):
             self._cmd("continue")
 
     def _skip_run_dark(self):
-        if self.state == "AWAIT_COVER":
+        if self.state == "NIGHT_PROMPT":
+            self._answer_night_prompt(False)
+        elif self.state == "AWAIT_COVER":
             self._cmd("cancel_dark")
         elif self.state == "POST_RUN":
             self._cmd("finish")
+
+    def _answer_night_prompt(self, covered):
+        offer = self._night_offer
+        if offer and night_prompt.seconds_remaining(offer["deadline"]):
+            self._cmd("night_decision", offer["dir"], offer["deadline"], covered)
+            self._night_offer = None
+        self.dark_prompt.hide()
 
     # =================================================================== events
     def _read_background_notices(self):
@@ -2050,10 +2084,13 @@ class Window(Q.QMainWindow):
                     self._auto_failed = self._auto_live; self._auto_live = False
                 if e["state"] not in ("DARK", "LAMP"):
                     self.progress.setVisible(False)
+            elif t == "night_prompt" and self.state == "NIGHT_PROMPT":
+                self._night_offer = dict(e)
+                self._when_started(self._queue_dark_prompt)
             elif t == "background_notification":
                 self._report_background(e)
             elif t == "background_missed":
-                notice = f"{Path(e['dir']).name}: no qualifying night background. A covered dark can be added later."
+                notice = f"No night spectrum was saved for {Path(e['dir']).name}. A covered dark can be added later."
                 self._log(notice)
                 self.statusBar().showMessage(notice, 60000)
             elif t == "device":
@@ -2083,7 +2120,7 @@ class Window(Q.QMainWindow):
                     self.n_bursts += 1; self.m["bursts"].setText(str(self.n_bursts))
             elif t == "clock":
                 txt = (f"Clock offset {e['offset_s']:+.2f} s" if e["ok"] else "Clock check failed (no network?)") + \
-                      ("" if e["w32time"] else "; Windows time service not running")
+                      ("; Windows time service not running" if sys.platform == "win32" and not e["w32time"] else "")
                 self.clock_lbl.setText(txt); self.clock_lbl.setStyleSheet(f"color: {ORANGE if e['warn'] else TEXT2}")
                 self.clock_lbl.setToolTip("SNTP check against pool.ntp.org at Start, hourly and at Stop")
             elif t == "error":
@@ -2157,6 +2194,7 @@ class Window(Q.QMainWindow):
     def _apply_snapshot(self, snap):
         self.viewing = None; self.a_close_rec.setEnabled(False)
         self.slots.clear(); self.spectra.clear(); self.spec_stride = 1; self._slot_count = 0
+        self.darks = {}; self.hot = None
         if snap.get("device"):
             self._handle(dict(type="device", **snap["device"]))
         if snap.get("run"):
@@ -2165,6 +2203,8 @@ class Window(Q.QMainWindow):
             self._handle(dict(type="darks", darks=snap["darks"]))
         if snap.get("hot"):
             self._handle(dict(type="hot_pixels", **snap["hot"]))
+        elif not snap.get("darks"):
+            self._update_mask()
         for ev in snap.get("history", []):
             self._on_slot(ev)
         if snap.get("scan"):
@@ -2179,6 +2219,9 @@ class Window(Q.QMainWindow):
                 self._log(line)
             self._log("---- live ----")
         self._set_state(snap.get("state", "DISCONNECTED"), snap.get("detail", ""))
+        self._night_manual = bool(snap.get("night_manual"))
+        if snap.get("night_prompt"):
+            self._handle(dict(snap["night_prompt"], type="night_prompt"))
         if snap.get("background_notification"):
             self._handle(dict(snap["background_notification"], type="background_notification"))
         self._dirty_ts = True; self._draw_live(force=True) if self.latest is not None else None
@@ -2335,6 +2378,8 @@ class Window(Q.QMainWindow):
             self._fetch_weather([d])
 
     def _slow_tick(self):
+        if self._night_offer and self._started:
+            self._show_dark_prompt()
         while self._wx_log:
             self._log(self._wx_log.pop(0))
         self.clock.setText(dt.datetime.now(LOCAL_TZ).strftime("%H:%M:%S"))
