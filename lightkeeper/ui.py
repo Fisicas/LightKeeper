@@ -326,6 +326,8 @@ class Window(Q.QMainWindow):
         self._edge_layout = None
         self._repeat_save = None
         self._setup_scrolled = 0.0
+        self._setup_before_full = None
+        self._full_from_maximized = False
         self._scrub_t = None; self._usable_cache = (None, 0); self._recent_shown = None; self._wf_shown = None
         self._applying_setup = False; self._setup_from = None; self._wx_log = []
         self.viewing = None; self._load = None; self.link = None; self._expect_attach = None; self._closed_run = False; self._a1_ylim = None; self._last_attach_try = 0.0
@@ -361,7 +363,9 @@ class Window(Q.QMainWindow):
         v.addWidget(self._header())
         body = Q.QHBoxLayout(); body.setContentsMargins(0, 0, 0, 0); body.setSpacing(0); v.addLayout(body, 1)
         self.setup = self._left(); body.addWidget(self.setup)
-        right = Q.QWidget(); rv = Q.QVBoxLayout(right); rv.setContentsMargins(12, 6, 12, 0); rv.setSpacing(0)
+        right = Q.QWidget()
+        self.content_layout = rv = Q.QVBoxLayout(right)
+        rv.setContentsMargins(12, 6, 12, 0); rv.setSpacing(0)
         self.range_bar = self._range_bar()
         self.tabs = Q.QTabWidget(); self.tabs.setDocumentMode(True); rv.addWidget(self.tabs); body.addWidget(right, 1)
         self._tab_spectrum(); self._tab_waterfall(); self._tab_timeseries(); self._tab_schedule(); self._tab_calibration(); self._tab_events()
@@ -370,8 +374,10 @@ class Window(Q.QMainWindow):
         self.progress = Q.QProgressBar(); self.progress.setMaximumWidth(260); self.progress.setVisible(False)
         self.statusBar().addPermanentWidget(self.progress)
         self.clock_lbl = Q.QLabel(""); self.statusBar().addPermanentWidget(self.clock_lbl)
-        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+B"), self, activated=lambda: self._set_setup_visible(not self.setup.isVisible()))
+        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+B"), self, activated=self._toggle_setup)
         QtGui.QShortcut(QtGui.QKeySequence("F11"), self, activated=self._toggle_full)
+        self._exit_full_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Escape"), self, activated=self._toggle_full)
+        self._exit_full_shortcut.setEnabled(False)
         QtGui.QShortcut(QtGui.QKeySequence("Ctrl+S"), self, activated=self._save_spectrum)
         self._set_setup_visible(self.settings.value("setup_visible", True, type=bool), remember=False)
         self._set_state("DISCONNECTED")
@@ -401,7 +407,10 @@ class Window(Q.QMainWindow):
         r.addWidget(self.range_from); t = Q.QLabel("to"); t.setObjectName("secondary"); r.addWidget(t); r.addWidget(self.range_to)
         self.btn_range_reset = Q.QPushButton("Reset"); self.btn_range_reset.setToolTip("Back to the usable daylight, found automatically")
         r.addWidget(self.btn_range_reset)
-        self.range_info = Q.QLabel(""); self.range_info.setObjectName("secondary"); r.addWidget(self.range_info); r.addStretch(1)
+        self.range_info = Q.QLabel("")
+        self.range_info.setObjectName("secondary")
+        self.range_info.setWordWrap(True)
+        r.addWidget(self.range_info, 1)
         self.btn_open_rec = Q.QPushButton("Open recorded run…"); self.btn_open_rec.clicked.connect(self._open_recorded_run)
         r.addWidget(self.btn_open_rec)
         self.range_mode.currentIndexChanged.connect(self._range_mode_changed)
@@ -523,12 +532,16 @@ class Window(Q.QMainWindow):
         return [x for x in items if a <= key(x) <= b], txt
 
     def _header(self):
-        f = Q.QFrame(); f.setObjectName("strip"); outer = Q.QVBoxLayout(f); outer.setContentsMargins(16, 10, 16, 10); outer.setSpacing(8)
+        f = Q.QFrame(); f.setObjectName("strip")
+        self.header_layout = outer = Q.QVBoxLayout(f)
+        outer.setContentsMargins(16, 10, 16, 10); outer.setSpacing(8)
         top = Q.QHBoxLayout(); top.setSpacing(10); outer.addLayout(top)
         ic = Q.QLabel(); ic.setPixmap(icon().pixmap(26, 26)); top.addWidget(ic)
         t = Q.QLabel(APP_NAME); t.setObjectName("appname"); top.addWidget(t)
-        self.run_lbl = Q.QLabel("No run"); self.run_lbl.setObjectName("runname"); top.addWidget(self.run_lbl)
-        top.addStretch(1)
+        self.run_lbl = Q.QLabel("No run")
+        self.run_lbl.setObjectName("runname")
+        self.run_lbl.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Preferred)
+        top.addWidget(self.run_lbl, 1)
         self.state_lbl = Q.QLabel(""); self.state_lbl.setObjectName("statechip"); top.addWidget(self.state_lbl)
         self.clock = Q.QLabel(""); self.clock.setObjectName("clock"); self.clock.setMinimumWidth(80)
         self.clock.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter); top.addWidget(self.clock)
@@ -538,7 +551,7 @@ class Window(Q.QMainWindow):
         self.btn_run_dark.clicked.connect(self._request_run_dark)
         top.addWidget(self.btn_run_dark)
         self.btn_setup = Q.QPushButton("Hide setup"); self.btn_setup.setObjectName("flat"); self.btn_setup.setToolTip("Show or hide the setup panel (Ctrl+B)")
-        self.btn_setup.clicked.connect(lambda: self._set_setup_visible(not self.setup.isVisible())); top.addWidget(self.btn_setup)
+        self.btn_setup.clicked.connect(self._toggle_setup); top.addWidget(self.btn_setup)
         more = Q.QToolButton(); more.setText("More"); more.setObjectName("flat"); more.setPopupMode(Q.QToolButton.ToolButtonPopupMode.InstantPopup)
         m = Q.QMenu(more)
         self.a_open_run = m.addAction("Open run folder", lambda: self.run_dir and
@@ -556,15 +569,21 @@ class Window(Q.QMainWindow):
             QtCore.QUrl.fromLocalFile(str(app_home() / "logs"))))
         m.addAction("About LightKeeper", self._about)
         more.setMenu(m); top.addWidget(more)
-        fs = Q.QPushButton("Full screen"); fs.setObjectName("flat"); fs.setToolTip("F11"); fs.clicked.connect(self._toggle_full); top.addWidget(fs)
+        self.btn_fullscreen = Q.QPushButton("Full screen")
+        self.btn_fullscreen.setObjectName("flat"); self.btn_fullscreen.setToolTip("F11")
+        self.btn_fullscreen.clicked.connect(self._toggle_full); top.addWidget(self.btn_fullscreen)
         # metrics
-        row = Q.QHBoxLayout(); row.setSpacing(28); outer.addLayout(row); self.m = {}
+        self.metric_row = row = Q.QHBoxLayout()
+        row.setSpacing(28); outer.addLayout(row); self.m = {}; self.metric_groups = {}
         for key, lab in [("slots", "Slots recorded"), ("int", "Integration, ms"), ("n", "Scans per slot"), ("peak", "Peak counts"),
                          ("sat", "Saturated slots"), ("bursts", "Bursts"), ("darks", "Dark sets"), ("size", "Data written, MB"),
                          ("temp", "Detector, °C")]:
-            col = Q.QVBoxLayout(); col.setSpacing(0)
+            group = Q.QWidget()
+            col = Q.QBoxLayout(Q.QBoxLayout.Direction.TopToBottom, group)
+            col.setContentsMargins(0, 0, 0, 0); col.setSpacing(0)
             a = Q.QLabel(lab); a.setObjectName("metric_label"); b = Q.QLabel("–"); b.setObjectName("metric")
-            col.addWidget(a); col.addWidget(b); row.addLayout(col); self.m[key] = b
+            col.addWidget(a); col.addWidget(b); row.addWidget(group)
+            self.m[key] = b; self.metric_groups[key] = group
         row.addStretch(1)
         nv = Q.QVBoxLayout(); nv.setSpacing(0)
         self.next_lbl = Q.QLabel(""); self.next_lbl.setObjectName("secondary"); self.next_lbl.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight)
@@ -1132,12 +1151,64 @@ class Window(Q.QMainWindow):
         f.setRowVisible(self.stop_edit, stm == 0); f.setRowVisible(self.row_stop_event, stm == 1)
 
     def _set_setup_visible(self, on, remember=True):
+        if self._setup_before_full is not None and not remember:
+            # A recorder may attach or finish while the full-screen layout is active.
+            self._setup_before_full = bool(on)
+            return
         self.setup.setVisible(bool(on)); self.btn_setup.setText("Hide setup" if on else "Show setup")
-        if remember:
+        if remember and self._setup_before_full is None:
             self.settings.setValue("setup_visible", bool(on))
 
+    def _toggle_setup(self):
+        self._set_setup_visible(self.setup.isHidden())
+
     def _toggle_full(self):
-        self.showNormal() if self.isFullScreen() else self.showFullScreen()
+        if not self.isFullScreen():
+            self.showFullScreen()
+        elif self._full_from_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() != QtCore.QEvent.Type.WindowStateChange:
+            return
+        full = self.isFullScreen()
+        if full == (self._setup_before_full is not None):
+            return
+        if full:
+            self._full_from_maximized = bool(event.oldState() & QtCore.Qt.WindowState.WindowMaximized)
+            setup_was_visible = not self.setup.isHidden()
+            self._set_setup_visible(False, remember=False)
+            self._setup_before_full = setup_was_visible
+        else:
+            restore_setup = self._setup_before_full
+            self._setup_before_full = None
+            self._set_setup_visible(restore_setup, remember=False)
+        self._set_fullscreen_layout(full)
+
+    def _set_fullscreen_layout(self, full):
+        self.btn_fullscreen.setText("Exit full screen" if full else "Full screen")
+        self.btn_fullscreen.setToolTip("F11 or Esc" if full else "F11")
+        self._exit_full_shortcut.setEnabled(full)
+        pad = 6 if full else 10
+        self.header_layout.setContentsMargins(16, pad, 16, pad)
+        self.header_layout.setSpacing(4 if full else 8)
+        self.metric_row.setSpacing(16 if full else 28)
+        for key, group in self.metric_groups.items():
+            group.setVisible(not full or key in ("int", "sat"))
+            if key in ("int", "sat"):
+                direction = Q.QBoxLayout.Direction.LeftToRight if full else Q.QBoxLayout.Direction.TopToBottom
+                group.layout().setDirection(direction)
+                group.layout().setSpacing(6 if full else 0)
+        self.link_lbl.setVisible(not full)
+        side, top = (8, 3) if full else (12, 6)
+        self.content_layout.setContentsMargins(side, top, side, 0)
+        self.live_info.setVisible(not full)
+        self.live_info_compact.setVisible(full)
+        self.c_spec.ax[0].get_gridspec().set_height_ratios([3.0 if full else 2.0, 0.06, 1.0])
+        self.c_spec.draw_idle()
 
     def _about(self):
         Q.QMessageBox.about(self, f"About {APP_NAME}", f"<b>{APP_NAME} {VERSION}</b><br>Time-resolved spectroscopy logger for Ocean "
@@ -1201,8 +1272,15 @@ class Window(Q.QMainWindow):
         self.spec_cur_info.setFixedHeight(self.spec_cur_info.fontMetrics().height() + 4)
         for c in (self.cb_auto, self.cb_dark, self.cb_rate, self.cb_log, self.cb_mask, self.cb_cal):
             c.toggled.connect(lambda *_: self._draw_live(force=True))
-        self.live_info = Q.QLabel(""); self.live_info.setObjectName("secondary"); self.live_info.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-        self.live_info.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Preferred); r.addWidget(self.live_info, 1)   # long text must not widen the window
+        self.live_info = Q.QLabel()
+        self.live_info_compact = Q.QLabel()
+        for label in (self.live_info, self.live_info_compact):
+            label.setObjectName("secondary")
+            label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            # Spectrum metadata may be longer than the room left after the controls.
+            label.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Preferred)
+            r.addWidget(label, 1)
+        self.live_info_compact.hide()
         v.addLayout(r); v.addWidget(self.spec_cur_info); v.addWidget(self.c_spec, 1)
         tr = Q.QHBoxLayout(); tr.setContentsMargins(8, 0, 8, 2); tr.setSpacing(8)
         self.scrub_first = Q.QLabel(""); self.scrub_first.setObjectName("secondary"); tr.addWidget(self.scrub_first)
@@ -1346,8 +1424,10 @@ class Window(Q.QMainWindow):
         v = Q.QVBoxLayout(); self.c_cal = Canvas(2, 1, [2.2, 1], sharex=True)
         r = Q.QHBoxLayout(); r.addWidget(plot_toolbar(self.c_cal, self))
         b = Q.QPushButton("Fit y"); b.setToolTip("Stretch the y-axes to the data in the visible wavelength range"); b.clicked.connect(self._cal_fit_y)
-        r.addWidget(b); hint = Q.QLabel("Wheel stretches y, Shift+wheel zooms x, Ctrl+wheel both; double-click resets"); hint.setObjectName("secondary")
-        r.addWidget(hint); r.addStretch(1); v.addLayout(r); v.addWidget(self.c_cal, 1); h.addLayout(v, 1)
+        r.addWidget(b)
+        hint = Q.QLabel("Wheel stretches y, Shift+wheel zooms x, Ctrl+wheel both; double-click resets")
+        hint.setObjectName("secondary"); hint.setWordWrap(True)
+        r.addWidget(hint, 1); v.addLayout(r); v.addWidget(self.c_cal, 1); h.addLayout(v, 1)
         self.c_cal.mpl_connect("scroll_event", self._on_scroll); self.c_cal.mpl_connect("button_press_event", self._on_click)
         self.c_cal.ax[0].set_title("Lamp spectrum, dark-subtracted, with NIST reference lines")
         self.c_cal.ax[1].set_title("Fit residual (NIST − fit)")
@@ -2541,10 +2621,14 @@ class Window(Q.QMainWindow):
         peak = float(np.max(y[show])) if show.any() else 0
         hidden = int((~show[channels]).sum())
         edge_info = f", {len(x) - len(xx)} terminal channels hidden" if len(xx) < len(x) else ""
-        self.live_info.setText(f"{us / 1000:g} ms, peak {peak:,.0f} counts, {'matched dark available' if d is not None else 'no matched dark'}, "
-                               + (f"{hidden} hot/cold pixels hidden, " if hidden else
-                                  ("hot pixels shown, " if not self.cb_mask.isChecked() else "no hot-pixel list (take a dark set), "))
-                               + self.axis_label + edge_info)
+        dark_info = "matched dark available" if d is not None else "no matched dark"
+        details = (f"{us / 1000:g} ms, peak {peak:,.0f} counts, {dark_info}, "
+                   + (f"{hidden} hot/cold pixels hidden, " if hidden else
+                      ("hot pixels shown, " if not self.cb_mask.isChecked() else "no hot-pixel list (take a dark set), "))
+                   + self.axis_label + edge_info)
+        self.live_info.setText(details)
+        self.live_info_compact.setText(f"Peak {peak:,.0f} counts · {dark_info}")
+        self.live_info_compact.setToolTip(details)
         if force or len(self.spectra) and getattr(self, "_drawn_spec", 0) != len(self.spectra):
             self._draw_recent()
         self.spec_cursor.sync(); self._spec_cursor_text()

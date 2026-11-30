@@ -46,6 +46,11 @@ The setup panel only shows the fields that apply:
 Whether the panel is shown is remembered between sessions. It steps aside while the window is attached to a running
 recorder, and comes back when the run closes.
 
+**Full screen** (F11) hides setup and compresses the header to give every tab more room. It keeps the run name, recorder
+state, clock, integration time, saturated-slot count and next scheduled event visible. On the Spectrum tab, the live
+scan gets more height. Use **Show setup** (Ctrl+B) to open the panel temporarily. **Exit full screen**, F11 or Esc returns
+to the regular layout and restores the earlier window size and setup visibility.
+
 **Wheel guard.** Spin boxes and drop-downs react to the mouse wheel only after you click into them, so scrolling the
 setup panel can never change a value.
 
