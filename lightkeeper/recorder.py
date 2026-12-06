@@ -209,6 +209,7 @@ class Recorder(QtCore.QObject):
             self.run_status = None
         self.state, self.detail = "DISCONNECTED", "starting"
         self.device = None; self.run = None; self.darks = None; self.hot = None; self.scan = None; self.int_us = None
+        self.dark_source = None
         self.counters = dict(bursts=0, dark_sets=0)
         self.recent = collections.deque(maxlen=HISTORY_RECENT); self.sparse = []; self.sparse_stride = 1; self.n_hist = 0
         self.logs = collections.deque(maxlen=500)
@@ -361,7 +362,8 @@ class Recorder(QtCore.QObject):
     # ---------------------------------------------------------------- snapshot for a window that attaches
     def _snapshot(self):
         return dict(type="snapshot", pid=os.getpid(), serial=self.serial, version=VERSION, state=self.state, detail=self.detail,
-                    device=self.device, run=self.run, darks=self.darks, hot=self.hot, scan=self.scan, int_us=self.int_us,
+                    device=self.device, run=self.run, darks=self.darks, dark_source=self.dark_source, hot=self.hot,
+                    scan=self.scan, int_us=self.int_us,
                     counters=dict(self.counters), history=list(self.sparse) + list(self.recent), sparse_stride=self.sparse_stride,
                     logs=list(self.logs), last_slot=self.last_slot, background_notification=self.background_notification,
                     night_prompt=self.night_prompt, night_manual=self._night_manual)
@@ -479,7 +481,14 @@ class Recorder(QtCore.QObject):
         if t == "int":
             self.int_us = e["int_us"]; return True
         if t == "darks":
-            self.darks = e["darks"]; self.counters["dark_sets"] += 1; return True
+            self.darks = e["darks"]
+            inherited = e.get("inherited", False)
+            self.dark_source = e.get("source") if inherited else None
+            if inherited or (self.hot and self.hot.get("inherited")):
+                self.hot = None
+            if not inherited:
+                self.counters["dark_sets"] += 1
+            return True
         if t == "hot_pixels":
             self.hot = {k: v for k, v in e.items() if k != "type"}; return True
         if t == "device":
@@ -576,6 +585,7 @@ class Recorder(QtCore.QObject):
                 self.sparse.clear()
                 self.sparse_stride, self.n_hist = 1, 0
                 self.last_slot = self.scan = self.darks = self.hot = None
+                self.dark_source = None
                 self.counters = dict(bursts=0, dark_sets=0)
             remove_legacy_logon_entries(self.run_dir)
             note = set_watchdog_task(True)

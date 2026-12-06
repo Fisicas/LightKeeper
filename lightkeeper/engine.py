@@ -487,7 +487,7 @@ class Engine(threading.Thread):
         if self.dev is None or self.state not in ("IDLE", "PREVIEW"):
             self.emit("error", text="connect a spectrometer (and stop any other activity) before starting a run"); return
         plan = RunPlan.from_dict(plan_dict)
-        self.darks = {}                      # live-view darks never stand in for the run's own
+        self.darks = {}                      # a live-view dark never stands in for a run reference
         t_start, t_stop = plan.start_dt(), plan.stop_dt()
         if not 1 <= plan.day_index <= plan.run_days <= 366:
             self.emit("error", text="Number of acquisition days must be between 1 and 366"); return
@@ -569,6 +569,8 @@ class Engine(threading.Thread):
         self.ctx["next_plan"] = following_day(plan, t_start, t_stop)
         self.ctx["recovery_until_local"] = plan.series_until_local or (
             night_background_window(t_stop)[1].isoformat() if plan.auto_background and plan.post_darks else None)
+        if previous_day and not plan.pre_darks:
+            self._prepare_inherited_dark(previous_day, info)
         self._save_state(status="open")
         self.emit("run", dir=str(run_dir), plan=plan.to_dict(), ladder_us=lad, t_start=t_start.isoformat(), t_stop=t_stop.isoformat(),
                   previous_day=previous_day, recovery_until_local=self.ctx["recovery_until_local"])
@@ -589,6 +591,7 @@ class Engine(threading.Thread):
                 return
             self.set_state("AWAIT_UNCOVER", "pre-run darks done: uncover the input, then Continue")
         else:
+            self._restore_inherited_dark(info)
             self._arm_run()
 
     def _c_pause_dark(self, folder=None):
@@ -843,6 +846,32 @@ class Engine(threading.Thread):
                 self.emit("error", text=f"reading darks from {f.name}: {e!r}")
         return {u: np.mean(v, 0) for u, v in acc.items()}
 
+    def _prepare_inherited_dark(self, previous_day, info):
+        c = self.ctx
+        try:
+            runview.inherit_post_dark(c["dir"], previous_day, c["plan"], info, self.dev.wavelengths, c["dark_ladder"])
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            self.log("inherited_dark_unavailable", str(exc))
+
+    def _restore_inherited_dark(self, info):
+        c = self.ctx
+        path = c["dir"] / runview.INHERITED_DARK_FILE
+        if not path.is_file():
+            return
+        reference = runview.inherited_dark(c["dir"], self.dev.wavelengths, info, c["plan"].series_id,
+                                           c["meta"].get("previous_day"))
+        if reference is None:
+            self.log("inherited_dark_unavailable", "Saved reference is unreadable or differs from this detector")
+            return
+        self.darks = {u: v for u, v in reference["means"].items() if u in c["dark_ladder"]}
+        if not self.darks:
+            return
+        source = reference["source"]
+        self.emit("darks", darks={u: v.astype(np.float32) for u, v in self.darks.items()}, inherited=True, source=source)
+        if h := reference["hot"]:
+            self.emit("hot_pixels", hot=h["hot"], cold=h["cold"], int_us=h["int_us"], inherited=True, source=source)
+        self.log("inherited_dark", source)
+
     @staticmethod
     def _close_predecessor(folder, child):
         """Repair a handoff if the recorder died after advertising the child but before closing its parent."""
@@ -945,10 +974,15 @@ class Engine(threading.Thread):
                                      f"{', '.join(f'{u / 1000:g}' for u in dl)} ms")
         prevent_sleep(True)
         self.darks = self._load_darks(run_dir, self.ctx["dark_sets"])
-        if self.darks:
+        own_darks = bool(self.darks)
+        if own_darks:
             self.emit("darks", darks={k: v.astype(np.float32) for k, v in self.darks.items()})
-        if meta.get("hot_pixels"):
-            h = meta["hot_pixels"]
+        else:
+            if (meta.get("previous_day") and not self.ctx["n_slots"] and st.get("phase") in ("IDLE", "STANDBY")
+                    and not (run_dir / runview.INHERITED_DARK_FILE).exists()):
+                self._prepare_inherited_dark(meta["previous_day"], info)
+            self._restore_inherited_dark(info)
+        if (own_darks or not self.darks) and (h := meta.get("hot_pixels")):
             self.emit("hot_pixels", hot=h.get("hot", []), cold=h.get("cold", []), int_us=(h.get("sets") or [{}])[-1].get("int_us"),
                       source="dark sets of this run")
         resume_us = st.get("dark_resume_int_us") if st.get("dark_pause_from") else None
@@ -1528,7 +1562,8 @@ class Engine(threading.Thread):
         old_state = read_json(c["dir"] / "run_state.json")
         old_state.update(status="closed", updated_local=iso_local(wall_ns()))
         write_json_atomic(c["dir"] / "run_state.json", old_state)
-        self.emit("day_closed", dir=str(c["dir"]), next_dir=str(folder), rows=c["writer"].snapshot()[0])
+        self.emit("day_closed", dir=str(c["dir"]), next_dir=str(folder), rows=c["writer"].snapshot()[0],
+                  post_dark_saved=any(d["label"] == "post" and d.get("complete") for d in c["dark_sets"]))
 
     def _finalize(self, why):
         c = self.ctx

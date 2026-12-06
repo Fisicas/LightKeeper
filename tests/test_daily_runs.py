@@ -8,6 +8,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
+
+from lightkeeper import runview
 from lightkeeper.devices import SIM_ID
 from lightkeeper.engine import Engine
 from lightkeeper.schedule import RunPlan, first_day_label, following_day, next_label, night_background_window, sun_events
@@ -87,6 +90,8 @@ class TestDailyRuns(unittest.TestCase):
         self.assertEqual(journal(child)["previous_day"], original.name)
         self.assertEqual(journal(child)["series_id"], journal(original)["series_id"])
         self.assertEqual(self.engine.ctx["t_start"].hour, 7)
+        self.assertEqual(self.engine.darks, {})
+        self.assertFalse((child / "inherited_dark.json").exists())
         self.engine._c_stop()
         self.engine._c_finish()
         self.assertIsNone(self.engine.ctx)
@@ -156,8 +161,95 @@ class TestDailyRuns(unittest.TestCase):
         self.assertEqual(self.engine.state, "AWAIT_UNCOVER")
         records = self.engine.ctx["dark_sets"]
         self.assertEqual([(r["label"], r["use_for_background"]) for r in records], [("post", True)])
+        expected = self.engine.darks[8_000].copy()
         self.engine._c_continue()
         self.assertEqual(self.engine.state, "STANDBY")
+        np.testing.assert_allclose(self.engine.darks[8_000], expected, rtol=1e-6, atol=1e-5)
+
+    def test_post_dark_carries_to_next_day_and_manual_dark_supersedes_it(self):
+        first = self.start_run(int_ms=50, auto_background=False)
+        self.end_day()
+        self.engine._c_pause_dark()
+        self.assertEqual(self.engine.state, "AWAIT_COVER")
+        self.engine._c_collect_dark()
+        self.assertEqual(self.engine.state, "AWAIT_UNCOVER")
+        expected = self.engine.darks[50_000].copy()
+        record, = self.engine.ctx["dark_sets"]
+        self.assertEqual(record["label"], "post")
+        self.assertTrue(record["complete"])
+
+        with patch.object(self.engine, "emit", wraps=self.engine.emit) as emit:
+            self.engine._c_continue()
+        self.assertEqual(self.engine.state, "STANDBY")
+        child = self.engine.ctx["dir"]
+        self.assertNotEqual(child, first)
+        self.assertEqual(self.engine.ctx["dark_sets"], [])
+        np.testing.assert_allclose(self.engine.darks[50_000], expected, rtol=1e-6, atol=1e-5)
+        kinds = [call.args[0] for call in emit.call_args_list]
+        for kind in ("darks", "hot_pixels"):
+            self.assertLess(kinds.index("run"), kinds.index(kind))
+            event, = [call.kwargs for call in emit.call_args_list if call.args == (kind,)]
+            self.assertTrue(event["inherited"])
+            if kind == "darks":
+                self.assertIn(first.name, event["source"])
+
+        reference = json.loads((child / "inherited_dark.json").read_text())
+        self.assertEqual(reference["source_run"], first.name)
+        self.assertEqual(reference["session"], record["session"])
+        self.assertEqual(reference["acquired_local"], record["end_local"])
+        np.testing.assert_allclose(reference["mean_counts"]["50000"], expected, rtol=1e-6, atol=1e-5)
+        floor = np.asarray(reference["floor_counts"]["50000"])
+        self.assertEqual(floor.shape, expected.shape)
+        self.assertTrue(np.isfinite(floor).all() and (floor >= 0).all())
+        self.assertIsInstance(reference["hot_pixels"], dict)
+
+        self.engine._c_interrupt()
+        self.engine._shutdown()
+        self.engine = Engine()
+        self.engine._c_connect(SIM_ID)
+        self.engine._c_resume(child)
+        self.assertEqual(self.engine.state, "STANDBY")
+        np.testing.assert_allclose(self.engine.darks[50_000], expected, rtol=1e-6, atol=1e-5)
+
+        self.engine._c_pause_dark()
+        with patch.object(self.engine, "emit", wraps=self.engine.emit) as emit:
+            self.engine._c_collect_dark()
+            self.engine._c_continue()
+        self.assertEqual(self.engine.state, "STANDBY")
+        manual, = self.engine.ctx["dark_sets"]
+        self.assertEqual(manual["label"], "manual")
+        self.assertTrue(manual["complete"])
+        event, = [call.kwargs for call in emit.call_args_list if call.args == ("darks",)]
+        self.assertFalse(event.get("inherited", False))
+        np.testing.assert_array_equal(self.engine.darks[50_000].astype(np.float32), event["darks"][50_000])
+
+    def test_archived_day_uses_inherited_reference_at_exact_integration_only(self):
+        first = self.start_run(int_ms=50, auto_background=False, backoff_step_ms=0)
+        self.end_day()
+        self.engine._c_post_dark()
+        self.engine._c_continue()
+        child = self.engine.ctx["dir"]
+        self.clock.return_value = local(6, 7)
+        self.engine._begin_recording()
+        self.engine._record_slot()
+        self.engine._set_int(40_000, "unmatched test exposure")
+        self.engine._record_slot()
+        self.engine._c_interrupt()
+        first.rename(first.with_name("moved_after_acquisition"))
+
+        recorded = runview.load_run(child)
+        self.assertIn(first.name, recorded["dark_source"])
+        self.assertEqual(set(recorded["darks"]), {50_000})
+        for slot, (_, rate, counts) in zip(recorded["slots"], recorded["spectra"], strict=True):
+            if slot["int_ms"] == 50:
+                np.testing.assert_allclose(rate, (counts - recorded["darks"][50_000]) / 0.05, rtol=1e-6)
+            else:
+                self.assertEqual(slot["int_ms"], 40)
+                np.testing.assert_allclose(rate, counts / 0.04, rtol=1e-6)
+                self.assertTrue(np.isnan(slot["bg"]))
+        means, floors, source = runview.log_display_darks(recorded_file for recorded_file in child.glob("spectra_*.h5"))
+        self.assertEqual(source, recorded["dark_source"])
+        self.assertEqual(set(means), set(floors))
 
     def test_restart_after_timeout_retries_failed_raw_capture_without_new_consent(self):
         first = self.start_run()
@@ -319,6 +411,20 @@ class TestDailyRuns(unittest.TestCase):
         self.assertEqual(self.engine.ctx["plan"].day_index, 4)
         self.assertEqual(self.engine.ctx["t_start"], local(8, 7))
         self.assertEqual(len(list(self.folder.glob("*day_*"))), 2)
+
+    def test_covered_dark_does_not_carry_across_missed_days(self):
+        self.start_run(run_days=4, auto_background=False)
+        self.end_day()
+        self.engine._c_post_dark()
+        self.assertEqual(self.engine.state, "AWAIT_UNCOVER")
+        self.assertIn(8_000, self.engine.darks)
+        self.clock.return_value = local(8, 5)
+        self.engine._c_continue()
+        while self.engine.state == "ROLLOVER":
+            self.engine._advance_day()
+        self.assertEqual(self.engine.ctx["plan"].day_index, 4)
+        self.assertEqual(self.engine.darks, {})
+        self.assertFalse((self.engine.ctx["dir"] / "inherited_dark.json").exists())
 
     def test_slow_report_allows_next_day_slots_and_drains_before_close(self):
         first = self.start_run()

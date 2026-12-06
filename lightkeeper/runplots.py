@@ -13,7 +13,7 @@ from matplotlib.figure import Figure
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from .display import active_channels
-from .runview import MAX_SPECTRA, band_masks, broad_band_weights, log_display_darks
+from .runview import MAX_SPECTRA, band_masks, broad_band_weights, log_display_reference
 from .storage import LOCAL_TZ, local_dt
 
 
@@ -93,9 +93,9 @@ def _save_png(folder, name, image):
     raise FileExistsError(f"Too many versions of {original.name}")
 
 
-def _qc_metadata(locations, counts, channel_count):
+def _qc_metadata(locations, counts, channel_count, inherited_pixels=()):
     saturation = []
-    bad_pixels = set()
+    bad_pixels = {i for i in inherited_pixels if 0 <= i < channel_count}
     for file, count in zip(locations, counts):
         with h5py.File(file, "r") as source:
             recorded = source.get("blocks/n_saturated_scans")
@@ -232,7 +232,7 @@ def export_run_figures(run_dir, meta, *, output_dir=None, files=None):
     result = dict(raw_counts=raw_name, plotted_slots=len(selection), unique_recorded_slots=len(order), slot_stride=stride,
                   gap_cutoff_s=1.5 * cadence, raw_color_limits_counts=list(raw_limits))
 
-    darks, floors, dark_source = log_display_darks(files)
+    darks, floors, dark_source, inherited_pixels = log_display_reference(files)
     us = integrations[selection]
     channels = active_channels(model, len(wavelength))
     signal = raw[:, channels].copy()
@@ -273,7 +273,7 @@ def export_run_figures(run_dir, meta, *, output_dir=None, files=None):
                   log_pixels_below_floor=int(below_floor.sum()),
                   log_floor_rule="max(5 × matched single-scan dark SD, 2 × absolute pre/post dark shift) per channel when available")
     try:
-        saturation, usable = _qc_metadata(locations, np.diff(offsets), len(wavelength))
+        saturation, usable = _qc_metadata(locations, np.diff(offsets), len(wavelength), inherited_pixels)
         qc = _qc_values(wavelength[channels], usable[channels], signal, us, saturation[selection], missing, floors, channels)
         intervals = [(edges[0], edges[-1]) for edges in time_edges]
         acquisition = [(dates.date2num(times[group].astype("datetime64[ns]")),

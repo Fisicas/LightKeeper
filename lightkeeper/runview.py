@@ -17,13 +17,17 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from .procs import read_json
+from .devices import wavelength_digest
+from .procs import read_json, write_json_atomic
 from .storage import local_dt
 
 USABLE_FRACTION = 0.01
 USABLE_HOLD_S = 300.0
 MAX_SPECTRA = 1500
 CHUNK = 2000
+INHERITED_DARK_FILE = "inherited_dark.json"
+DARK_DEVICE_FIELDS = ("serial", "kind", "model", "native_max_counts", "electric_dark_correction",
+                      "nonlinearity_correction", "nonlinearity_coeffs", "scans_to_average_device", "boxcar")
 
 
 def band_masks(wl, valid=None):
@@ -94,7 +98,7 @@ def _usable_session(key, completed):
     return key in completed
 
 
-def _run_dark_sets(files):
+def _run_dark_sets(files, *, only=None, wavelength=None):
     sets: dict[tuple, dict] = {}
     files = list(files)
     completed = _completed_sessions(Path(files[0]).parent) if files else None
@@ -106,13 +110,95 @@ def _run_dark_sets(files):
                 sessions, exposures = g["session"][:], g["int_us"][:]
                 for session, label in set(zip(sessions, labels)):
                     key = int(session), label
-                    if not _usable_session(key, completed):
+                    if (only is not None and key != only) or not _usable_session(key, completed):
                         continue
+                    if wavelength is not None and not np.array_equal(h["wavelength_nm_device"][:], wavelength):
+                        raise ValueError(f"Detector wavelength axis differs in {Path(f).name}")
                     rows = np.flatnonzero((sessions == session) & (labels == label))
                     selection = slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
                     for us, y in zip(exposures[selection], g["spectrum"][selection]):
                         sets.setdefault(key, {}).setdefault(int(us), []).append(y)
     return sets
+
+
+def inherit_post_dark(folder, previous_day, plan, device, wavelength, integrations):
+    """Publish a compact reference before the child is registered. The source frames stay in their original files."""
+    if not plan.series_id or not previous_day or Path(previous_day).name != previous_day or previous_day in (".", ".."):
+        return
+    parent = folder.parent / previous_day
+    journal = read_json(parent / "run_state.json") or {}
+    if (journal.get("series_id") != plan.series_id or journal.get("day_index") != plan.day_index - 1
+            or journal.get("serial") != device["serial"] or journal.get("next_day_dir") != folder.name
+            or journal.get("phase") != "ROLLOVER" or journal.get("status") not in ("open", "closed")
+            or not journal.get("uncovered")):
+        return
+    record = next((s for s in reversed(journal.get("dark_sets", [])) if s.get("label") == "post"
+                   and s.get("complete") and s.get("covered") and s.get("use_for_background") and not s.get("error")), None)
+    if record is None:
+        return
+    meta = read_json(parent / "run_metadata.json") or {}
+    signature = {k: device.get(k) for k in DARK_DEVICE_FIELDS}
+    if signature != {k: meta.get("device", {}).get(k) for k in DARK_DEVICE_FIELDS}:
+        raise ValueError("The previous day's dark has different detector settings")
+    key = record["session"], "post"
+    files = sorted(p for p in parent.glob("spectra_*.h5") if not p.name.startswith("spectra_late_"))
+    scans = _run_dark_sets(files, only=key, wavelength=wavelength).get(key, {})
+    counts = {u: len(frames) for u, frames in scans.items()}
+    if not counts or sum(counts.values()) != record["n_scans"]:
+        raise ValueError("The previous day's covered dark is missing archived scans")
+    means, floors = {}, {}
+    for us in sorted(set(integrations) & scans.keys()):
+        frames = np.asarray(scans[us], dtype=np.float32)
+        if not np.isfinite(frames).all():
+            raise ValueError(f"Non-finite values in the previous day's {us} µs dark")
+        mean = frames.mean(axis=0, dtype=np.float64)
+        floor = 5 * frames.std(axis=0, ddof=1, dtype=np.float64) if len(frames) > 1 else np.zeros_like(mean)
+        means[us], floors[us] = mean.tolist(), floor.tolist()
+    if not means:
+        return
+    hot = next((h for h in (meta.get("hot_pixels") or {}).get("sets", [])
+                if (h.get("session"), h.get("label")) == key), None)
+    write_json_atomic(folder / INHERITED_DARK_FILE, dict(
+        source_run=previous_day, session=key[0], acquired_local=record["end_local"],
+        series_id=plan.series_id, device=signature, wavelength_sha256=wavelength_digest(wavelength),
+        scan_counts={u: counts[u] for u in means}, mean_counts=means, floor_counts=floors, hot_pixels=hot))
+
+
+def inherited_dark(folder, wavelength, device, series_id, previous_day):
+    reference = read_json(folder / INHERITED_DARK_FILE)
+    if (not isinstance(reference, dict) or not series_id or not previous_day
+            or reference.get("series_id") != series_id or reference.get("source_run") != previous_day
+            or reference.get("wavelength_sha256") != wavelength_digest(wavelength)):
+        return None
+    if reference.get("device") != {k: device.get(k) for k in DARK_DEVICE_FIELDS}:
+        return None
+    try:
+        means = {int(us): np.asarray(arr, float) for us, arr in reference["mean_counts"].items()}
+        floors = {int(us): np.asarray(arr, float) for us, arr in reference["floor_counts"].items()}
+        if (not means or means.keys() != floors.keys() or
+                any(arr.shape != wavelength.shape or not np.isfinite(arr).all()
+                    for arr in (*means.values(), *floors.values()))):
+            return None
+        source = (f"previous day's covered dark ({reference['source_run']}, post session {reference['session']}, "
+                  f"{reference['acquired_local']})")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    hot = reference.get("hot_pixels")
+    if (not isinstance(hot, dict) or not isinstance(hot.get("int_us"), int)
+            or any(not isinstance(hot.get(k), list) or any(not isinstance(i, int) for i in hot[k]) for k in ("hot", "cold"))):
+        hot = None
+    return dict(means=means, floors=floors, source=source, hot=hot)
+
+
+def _archived_inherited_dark(files):
+    if files:
+        folder = Path(files[0]).parent
+        if (folder / INHERITED_DARK_FILE).is_file():
+            meta = read_json(folder / "run_metadata.json") or {}
+            with h5py.File(files[0], "r") as data:
+                if "wavelength_nm_device" in data:
+                    return inherited_dark(folder, data["wavelength_nm_device"][:], meta.get("device", {}),
+                                          (meta.get("plan") or {}).get("series_id"), meta.get("previous_day"))
 
 
 def _selected_dark_set(sets):
@@ -126,20 +212,38 @@ def _dark_source(session, label):
     return f"{label.replace('_', ' ')} dark set (session {session})"
 
 
-def run_darks(files) -> tuple[dict, str]:
-    """Mean dark per integration time from the preferred complete reference for this run."""
+def _preferred_darks(files):
     sets = _run_dark_sets(files)
     if not sets:
-        return {}, "none"
+        reference = _archived_inherited_dark(files)
+        if reference:
+            return reference["means"], reference["source"], reference
+        return {}, "none", None
     session, label = key = _selected_dark_set(sets)
-    return {u: np.mean(scans, axis=0) for u, scans in sets[key].items()}, _dark_source(session, label)
+    return {u: np.mean(scans, axis=0) for u, scans in sets[key].items()}, _dark_source(session, label), None
+
+
+def run_darks(files) -> tuple[dict, str]:
+    """Mean dark per integration time from the preferred complete reference for this run."""
+    means, source, _ = _preferred_darks(list(files))
+    return means, source
 
 
 def log_display_darks(files):
     """Matching mean darks and a conservative pixel-wise display floor in counts."""
+    return log_display_reference(files)[:3]
+
+
+def log_display_reference(files):
+    """Also return any pixel exclusions attached to the inherited reference."""
+    files = list(files)
     sets = _run_dark_sets(files)
     if not sets:
-        return {}, {}, "none"
+        reference = _archived_inherited_dark(files)
+        if reference:
+            hot = reference["hot"] or {"hot": [], "cold": []}
+            return reference["means"], reference["floors"], reference["source"], hot["hot"] + hot["cold"]
+        return {}, {}, "none", []
     session, label = key = _selected_dark_set(sets)
     pre = next((sets[k] for k in sorted(sets) if k[1] == "pre"), {})
     post = next((sets[k] for k in sorted(sets, reverse=True) if k[1] == "post"), {})
@@ -152,22 +256,24 @@ def log_display_darks(files):
             drift = np.mean(post[us], axis=0) - np.mean(pre[us], axis=0)
             floor = np.maximum(floor, 2 * np.abs(drift))
         floors[us] = floor
-    return means, floors, _dark_source(session, label)
+    return means, floors, _dark_source(session, label), []
 
 
-def _dark_for(darks, us, n_px):
-    if not darks:
+def _dark_for(darks, us, n_px, *, exact_only=False):
+    if int(us) in darks:
+        return darks[int(us)]
+    if not darks or exact_only:
         return np.zeros(n_px)
-    return darks.get(int(us), darks[min(darks, key=lambda k: abs(k - us))])
+    return darks[min(darks, key=lambda k: abs(k - us))]
 
 
 def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
     """Everything the Waterfall and Time series tabs need from a recorded run. Read-only."""
     run_dir = Path(run_dir)
-    files = sorted(run_dir.glob("spectra_*.h5")) if files is None else files
+    files = sorted(run_dir.glob("spectra_*.h5")) if files is None else list(files)
     if not files:
         raise FileNotFoundError(f"no spectra_*.h5 files in {run_dir}")
-    darks, dark_src = run_darks(files)
+    darks, dark_src, inherited = _preferred_darks(files)
     sizes = []
     wl = None; hot = []; model = ""
     for f in files:
@@ -185,6 +291,8 @@ def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
     total = sum(sizes)
     if total == 0 or wl is None:
         raise ValueError(f"{run_dir.name} has no recorded slots")
+    if inherited and inherited["hot"]:
+        hot = inherited["hot"]["hot"] + inherited["hot"]["cold"]
     if valid is None or len(valid) != len(wl):
         valid = np.ones(len(wl), bool)
         if hot:
@@ -192,6 +300,7 @@ def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
     masks = band_masks(wl, valid)
     weights = broad_band_weights(wl, valid)
     stride = max(1, math.ceil(total / MAX_SPECTRA))
+    exact_only = inherited is not None
     slots, spectra, done, k = [], [], 0, 0
     for f, n in zip(files, sizes):
         if not n:
@@ -204,7 +313,7 @@ def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
             for a in range(0, n, CHUNK):
                 z = slice(a, min(n, a + CHUNK))
                 mean = b["mean"][z].astype(np.float64)
-                d = np.stack([_dark_for(darks, u, mean.shape[1]) for u in it[z]])
+                d = np.stack([_dark_for(darks, u, mean.shape[1], exact_only=exact_only) for u in it[z]])
                 rate = (mean - d) / (it[z][:, None] / 1e6)
                 met = band_metrics(rate, masks)
                 eligible = (sat[z] == 0) & np.isin(it[z], list(darks))
@@ -339,7 +448,8 @@ def summarize(run_dir, meta: dict, *, files=None) -> dict:
                     scans_per_s_min=min((b["scans_per_s"] for b in bursts), default=None),
                     scans_per_s_max=max((b["scans_per_s"] for b in bursts), default=None)),
         dark_sets=dict(labels=sorted(dk), integration_times_ms=sorted({u / 1000 for l in dk.values() for u in l}),
-                       pre_post_agreement=agree, post_darks_delay_min=meta.get("post_darks_delay_min")),
+                       pre_post_agreement=agree, post_darks_delay_min=meta.get("post_darks_delay_min"),
+                       analysis_reference=v["dark_source"] if len(it) else "none"),
         night_spectra=night,
         usable_light=usable, signal_above_100_counts_per_s=above100,
         clock_offset_s=dict(min=min(clocks), max=max(clocks), checks=len(clocks)) if clocks else {},

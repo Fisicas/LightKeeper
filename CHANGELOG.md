@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 (2026-12-05)
+
+- Confirm that a covered post-run dark was saved in the uncover prompt and again when the next day opens.
+- Carry over the previous day's covered post-run dark and its hot/cold pixel list when the detector settings and integration times match. Keep the source and acquisition time with the new run so the reference is available after a restart and in recorded review.
+
 ## 0.5.0
 
 - At the overnight prompt, the recorder counts down 600 seconds for an operator to choose a covered dark. A decline or timeout saves raw spectra of the open optical path, including any outdoor light.

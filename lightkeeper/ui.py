@@ -313,6 +313,7 @@ class Window(Q.QMainWindow):
         self.engine = Engine(); self.engine.start(); self._holds_device = False
         self.state = "DISCONNECTED"; self.info = {}; self.wl_dev = None; self.axis = None; self.axis_label = "device axis"
         self.latest = None; self.latest_int = None; self.latest_t = None; self.darks = {}; self.valid = None; self.hot = None
+        self.dark_source = None
         self.slots = []; self.spectra = []; self.spec_stride = 1; self._slot_count = 0; self._dirty_ts = False
         self.run_dir = None; self.plan = None; self.run_plan = None; self.run_times = None; self.cal = {}; self.cal_result = None; self.n_bursts = 0; self._last_ts_draw = 0.0
         self._dialog = False; self._last_live = 0; self._scan_new = False
@@ -576,7 +577,7 @@ class Window(Q.QMainWindow):
         self.metric_row = row = Q.QHBoxLayout()
         row.setSpacing(28); outer.addLayout(row); self.m = {}; self.metric_groups = {}
         for key, lab in [("slots", "Slots recorded"), ("int", "Integration, ms"), ("n", "Scans per slot"), ("peak", "Peak counts"),
-                         ("sat", "Saturated slots"), ("bursts", "Bursts"), ("darks", "Dark sets"), ("size", "Data written, MB"),
+                         ("sat", "Saturated slots"), ("bursts", "Bursts"), ("darks", "Darks taken"), ("size", "Data written, MB"),
                          ("temp", "Detector, °C")]:
             group = Q.QWidget()
             col = Q.QBoxLayout(Q.QBoxLayout.Direction.TopToBottom, group)
@@ -1462,7 +1463,7 @@ class Window(Q.QMainWindow):
     # =================================================================== state & controls
     def _reset_day_display(self):
         self.slots.clear(); self.spectra.clear(); self.spec_stride = 1; self._slot_count = 0
-        self.darks = {}; self.hot = None; self._update_mask()
+        self.darks = {}; self.dark_source = None; self.hot = None; self._update_mask()
         self.n_bursts = 0; self._next_burst = ""; self._scrub_t = None; self._wf_shown = None
         for metric in self.m.values():
             metric.setText("–")
@@ -1666,6 +1667,8 @@ class Window(Q.QMainWindow):
         if rate:
             y = y * 1e6 / us
         return dict(time=self._spectrum_time(), integration=us, raw=raw, dark=d if sub else None,
+                    dark_source=self.dark_source if sub else None,
+                    hot_cold_pixel_source=self.hot.get("source") if bridged and self.hot and self.hot.get("inherited") else None,
                     xy=np.column_stack((self._x(), y)), rate=rate, bridged=bridged, info=dict(self.info),
                     axis=self.axis_label, plan=self._plan(), label=self.label_edit.text().strip())
 
@@ -1693,6 +1696,9 @@ class Window(Q.QMainWindow):
                         site=dict(lat=plan.site_lat, lon=plan.site_lon),
                         raw_counts=[round(float(v), 2) for v in snapshot["raw"]],
                         dark_counts=[round(float(v), 2) for v in d] if sub else None)
+            for key in ("dark_source", "hot_cold_pixel_source"):
+                if snapshot.get(key):
+                    meta[key] = snapshot[key]
             if series:
                 meta["series"] = dict(id=series["id"], index=series["saved"] + 1, planned_scans=series["count"],
                                       minimum_interval_s=series["interval_ms"] / 1000)
@@ -2062,7 +2068,8 @@ class Window(Q.QMainWindow):
                 text += "\n" + self._prompt_detail
             confirm = night_prompt.COVERED if self._night_manual else "Port covered — record"
         elif state == "AWAIT_UNCOVER":
-            text = night_prompt.RESTORE if self._night_manual else "Uncover the input and restore the measurement geometry, then continue."
+            text = self._prompt_detail or (night_prompt.RESTORE if self._night_manual else
+                                            "Uncover the input and restore the measurement geometry, then continue.")
             confirm = night_prompt.RESTORED if self._night_manual else "Port uncovered — continue"
         else:
             return
@@ -2177,6 +2184,7 @@ class Window(Q.QMainWindow):
                 if self.info.get("serial") != e["info"].get("serial") or not np.array_equal(self.wl_dev, e["wavelengths"]):
                     self.latest = self.latest_int = self.latest_t = None
                     self.darks = {}
+                    self.dark_source = None
                     self._scan_new = False
                     self._edge_layout = None
                 self.info = e["info"]; self.wl_dev = np.asarray(e["wavelengths"]); self.axis = self.wl_dev.copy(); self.valid = np.ones(len(self.axis), bool)
@@ -2208,10 +2216,16 @@ class Window(Q.QMainWindow):
             elif t == "progress":
                 self.progress.setVisible(True); self.progress.setValue(int(100 * e["frac"])); self.progress.setFormat(e["what"])
             elif t == "darks":
-                self.darks = {int(k): np.asarray(v) for k, v in e["darks"].items()}; self._update_mask()
+                self.darks = {int(k): np.asarray(v) for k, v in e["darks"].items()}
+                inherited = e.get("inherited", False)
+                self.dark_source = e.get("source") if inherited else None
+                if inherited or (self.hot and self.hot.get("inherited")):
+                    self.hot = None
+                self._update_mask()
             elif t == "hot_pixels":
                 self.hot = {k: v for k, v in e.items() if k != "type"}; self._update_mask(); self._draw_live(force=True)
-                self.m["darks"].setText(str(int(self.m["darks"].text()) + 1 if self.m["darks"].text().isdigit() else 1))
+                if not e.get("inherited"):
+                    self.m["darks"].setText(str(int(self.m["darks"].text()) + 1 if self.m["darks"].text().isdigit() else 1))
             elif t == "run":
                 if self.viewing is not None:
                     self._close_recorded_run()
@@ -2226,6 +2240,11 @@ class Window(Q.QMainWindow):
                 self._update_schedule()
             elif t == "day_closed":
                 self._log(f"Day completed: {e['dir']}")
+                if e.get("post_dark_saved"):
+                    message = "Covered post-run dark saved."
+                    if self.run_dir == e.get("next_dir") and self.dark_source:
+                        message += " It is available as the next day's dark reference."
+                    self.statusBar().showMessage(message, 60000)
                 if self.cb_weather.isChecked():
                     self._fetch_weather([e["dir"]])
             elif t == "run_closed":
@@ -2274,13 +2293,14 @@ class Window(Q.QMainWindow):
     def _apply_snapshot(self, snap):
         self.viewing = None; self.a_close_rec.setEnabled(False)
         self.slots.clear(); self.spectra.clear(); self.spec_stride = 1; self._slot_count = 0
-        self.darks = {}; self.hot = None
+        self.darks = {}; self.dark_source = None; self.hot = None
         if snap.get("device"):
             self._handle(dict(type="device", **snap["device"]))
         if snap.get("run"):
             self._handle(dict(type="run", **snap["run"]))
         if snap.get("darks"):
-            self._handle(dict(type="darks", darks=snap["darks"]))
+            source = snap.get("dark_source")
+            self._handle(dict(type="darks", darks=snap["darks"], inherited=bool(source), source=source))
         if snap.get("hot"):
             self._handle(dict(type="hot_pixels", **snap["hot"]))
         elif not snap.get("darks"):
@@ -2551,7 +2571,9 @@ class Window(Q.QMainWindow):
             bad = np.abs(ex) > 6 * sg; bad[:30] = bad[-30:] = False
             src = f"{us / 1000:g} ms mean dark"
         else:
-            self.valid = np.ones(len(self.axis), bool); return
+            self.valid = np.ones(len(self.axis), bool)
+            self.cb_mask.setToolTip(self.cb_mask.text())
+            return
         self.valid = ~bad
         self.cb_mask.setToolTip(f"{int(bad.sum())} pixels, from the {src}")
         self._log(f"hot/cold pixels from the {src}: {int(bad.sum())} hidden at "
@@ -2622,13 +2644,20 @@ class Window(Q.QMainWindow):
         hidden = int((~show[channels]).sum())
         edge_info = f", {len(x) - len(xx)} terminal channels hidden" if len(xx) < len(x) else ""
         dark_info = "matched dark available" if d is not None else "no matched dark"
-        details = (f"{us / 1000:g} ms, peak {peak:,.0f} counts, {dark_info}, "
-                   + (f"{hidden} hot/cold pixels hidden, " if hidden else
-                      ("hot pixels shown, " if not self.cb_mask.isChecked() else "no hot-pixel list (take a dark set), "))
-                   + self.axis_label + edge_info)
+        if d is not None and self.dark_source:
+            dark_info = "matched dark from previous day"
+        if hidden:
+            hot_info = f"{hidden} hot/cold pixels hidden"
+        elif not self.cb_mask.isChecked():
+            hot_info = "hot pixels shown"
+        else:
+            hot_info = "hot-pixel list available" if self.hot else "no hot-pixel list (take a dark set)"
+        details = f"{us / 1000:g} ms, peak {peak:,.0f} counts, {dark_info}, {hot_info}, {self.axis_label}{edge_info}"
+        tooltip = f"{details}\nDark source: {self.dark_source}" if d is not None and self.dark_source else details
         self.live_info.setText(details)
+        self.live_info.setToolTip(tooltip)
         self.live_info_compact.setText(f"Peak {peak:,.0f} counts · {dark_info}")
-        self.live_info_compact.setToolTip(details)
+        self.live_info_compact.setToolTip(tooltip)
         if force or len(self.spectra) and getattr(self, "_drawn_spec", 0) != len(self.spectra):
             self._draw_recent()
         self.spec_cursor.sync(); self._spec_cursor_text()

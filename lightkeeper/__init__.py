@@ -6,5 +6,5 @@ over the whole integration-time ladder, and emission-line wavelength calibration
 import sys
 
 APP_NAME = "LightKeeper"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 UI_FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"

@@ -91,6 +91,15 @@ def check_window(app, work):
         window._cmd.assert_called_once_with("night_decision", str(work), 1600., False)
         window._set_state("STANDBY")
         assert window._night_offer is None and window.dark_prompt.isHidden()
+        window._set_state("AWAIT_UNCOVER", "Covered dark saved. Restore the fiber and confirm the input is open.")
+        app.processEvents()
+        assert window.dark_prompt.isVisible() and "Covered dark saved." in window.dark_prompt_text.text()
+        window._set_state("STANDBY", "Armed")
+        window.run_dir = str(work / "day_02")
+        window.dark_source = "previous day's covered dark"
+        window.cb_weather.setChecked(False)
+        window._handle(dict(type="day_closed", dir=str(work / "day_01"), next_dir=window.run_dir, post_dark_saved=True))
+        assert "available as the next day's dark reference" in window.statusBar().currentMessage()
         window.close()
         app.processEvents()
 
