@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0
+
+- Record a Maya2000 Pro and USB650 concurrently with separate background recorders, exposure settings, and fiber metadata.
+- Add a shared schedule and portable paired run manifest. Open or resume a pair from the run folder after the drive moves.
+- Show each instrument's data separately or together in a peak-normalized overlay with adjustable green and yellow defaults.
+- Add an offline Windows x64 installer with the runtime, acquisition and recovery tools, and signed USB driver packages for both models.
+
 ## 0.5.1 (2026-12-05)
 
 - Confirm that a covered post-run dark was saved in the uncover prompt and again when the next day opens.

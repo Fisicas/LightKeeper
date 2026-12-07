@@ -182,6 +182,8 @@ class Hub:
 
 
 class Recorder(QtCore.QObject):
+    _paired_stop = QtCore.Signal(str)
+
     def __init__(self, args):
         super().__init__()
         self.args = args
@@ -218,6 +220,7 @@ class Recorder(QtCore.QObject):
         self._show_recovered_run = args.resume_source in ("windows_restart", "linux_restart")
         self._connect_deadline = time.time() + 60; self._next_connect = 0.0; self._connecting = False
         self.engine = Engine()
+        self._paired_stop.connect(self._stop_paired_stream)
         self.hub = Hub(self._command, self._snapshot)
         self._write_session()
         self._tray()
@@ -229,10 +232,15 @@ class Recorder(QtCore.QObject):
 
     # ---------------------------------------------------------------- session file / bookkeeping
     def _write_session(self):
-        write_json_atomic(session_path(self.serial), dict(
+        session = dict(
             pid=os.getpid(), port=self.hub.port, authkey=self.hub.authkey.hex(), serial=self.serial, version=VERSION,
             run_dir=str(self.run_dir) if self.run_dir else None, started=dt.datetime.now(LOCAL_TZ).isoformat(),
-            supervisor_pid=os.environ.get("LIGHTKEEPER_SUPERVISOR_PID")))
+            supervisor_pid=os.environ.get("LIGHTKEEPER_SUPERVISOR_PID"))
+        if self.plan.dual_run_id:
+            stream_dir = self.run_dir.parent if self.run_dir else Path(self.plan.out_dir)
+            session.update(dual_run_id=self.plan.dual_run_id, dual_stream=self.plan.dual_stream,
+                           dual_root=str(stream_dir.parent))
+        write_json_atomic(session_path(self.serial), session)
 
     def _remove_session(self):
         s = read_json(session_path(self.serial))
@@ -326,10 +334,19 @@ class Recorder(QtCore.QObject):
 
     # ---------------------------------------------------------------- commands from windows / tray
     def _command(self, name, args):
-        if name == "interrupt":
+        if self.plan.dual_run_id and name in ("stop", "interrupt"):
+            self._paired_stop.emit(name)
+        elif name == "interrupt":
             self.engine.send("interrupt")
         else:
             self.engine.send(name, *args)
+
+    @QtCore.Slot(str)
+    def _stop_paired_stream(self, name):
+        if self._run_requested:
+            self.engine.send(name)
+        else:
+            self._exit(EXIT_INTERRUPTED)
 
     # ---------------------------------------------------------------- device connection
     def _try_connect(self):

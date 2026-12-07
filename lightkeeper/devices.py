@@ -6,6 +6,8 @@ Two backends, so that one installation finds whichever spectrometer is plugged i
   the USB650, USB2000(+), USB4000 and HR2000. OceanDirect is tried first; seabreeze adds only spectrometers whose serial
   OceanDirect did not list. If seabreeze is not installed, the window installs it once into its own folder
   (%LOCALAPPDATA%/LightKeeper/deps, never the Python environment); without it, OceanDirect devices still work.
+Paired Maya2000 Pro/USB650 acquisition uses the respective product-scoped SeaBreeze adapters. These avoid the
+broad OceanDirect and SeaBreeze USB initialization paths while either instrument is recording.
 Counts keep each detector's native scale (USB650: 12 bit, 0-4095); the saturation and exposure thresholds are scaled
 to it (levels()).
 
@@ -31,10 +33,19 @@ IS_LINUX = sys.platform.startswith("linux")
 
 
 SIM_ID = -1
+SIM_USB650_ID = -2
 SIM_LABEL = "Simulator (synthetic spectra, no hardware)"
+SIM_USB650_SERIAL = "SIM0002"
 MAYA_FLOOR_US = 8000
 SB_PREFIX = "sb:"                 # device id of a seabreeze spectrometer: "sb:<serial>"
 OD_PREFIX = "od:"                 # an OceanDirect one: "od:<serial>" (its integer ids change at every USB rescan)
+OCEAN_VID = 0x2457
+MAYA_PID = 0x102A
+USB650_PID = 0x1014
+PAIRED_BACKENDS = {
+    "seabreeze-maya2000pro": (MAYA_PID, "Maya2000 Pro", "maya"),
+    "seabreeze-usb650": (USB650_PID, "USB650", "usb650"),
+}
 _SDK = None
 _SB = None                        # loaded seabreeze pieces, or the error that stopped them
 SEABREEZE_PINS = ("seabreeze==2.11.0", "pyusb==1.3.1", "libusb-package==1.0.30.1", "importlib-resources==7.1.0")
@@ -75,26 +86,32 @@ def _sb_import():
             os.add_dll_directory(str(Path(libusb_package.__file__).parent))
         except OSError:
             pass
-    seabreeze.use("pyseabreeze", pyusb_backend="libusb1")
-    from seabreeze.pyseabreeze.transport import USBTransport, _pyusb_backend_instances
+    seabreeze.use("pyseabreeze", force=True, pyusb_backend="libusb1")
+    from seabreeze.pyseabreeze.transport import USBTransport, USBTransportHandle, _pyusb_backend_instances
+    from usb.util import dispose_resources
     libusb = libusb_package.get_libusb1_backend()
+    if libusb is None:
+        raise RuntimeError("libusb failed to load its native USB library")
     _pyusb_backend_instances["libusb1"] = libusb
     from seabreeze.pyseabreeze.api import _seabreeze_device_factory
+    from seabreeze.pyseabreeze.devices import SeaBreezeDevice as DeviceClass
     from seabreeze.spectrometers import Spectrometer
 
-    backend = dict(version=seabreeze.__version__, root=str(Path(seabreeze.__file__).resolve().parent),
-                   transport=USBTransport, factory=_seabreeze_device_factory, Spectrometer=Spectrometer)
-    if IS_LINUX:
-        from seabreeze.pyseabreeze.transport import USBTransportHandle
-        from usb.util import dispose_resources
+    class ScopedUSBHandle(USBTransportHandle):
+        def close(self):
+            # Release only this device. The stock close/destructor resets its USB interface.
+            _try(lambda: dispose_resources(self.pyusb_device))
 
-        class USB650Handle(USBTransportHandle):
-            def close(self):
-                # A USB reset on close can interrupt WSL's next open after discovery.
-                _try(lambda: dispose_resources(self.pyusb_device))
+    class MayaSpectrometer(Spectrometer):
+        def open(self):
+            super().open()
+            feature = self._dev.f.spectrometer
+            feature.get_wavelengths = lambda: _maya_wavelengths(feature)
 
-        backend.update(usb_handle=USB650Handle, libusb=libusb)
-    return backend
+    return dict(version=seabreeze.__version__, root=str(Path(seabreeze.__file__).resolve().parent),
+                transport=USBTransport, factory=_seabreeze_device_factory, Spectrometer=Spectrometer,
+                maya_spectrometer=MayaSpectrometer, device_class=DeviceClass,
+                usb_handle=ScopedUSBHandle, libusb=libusb)
 
 
 def seabreeze_backend():
@@ -123,7 +140,7 @@ def ensure_seabreeze(install: bool = True, log=None) -> bool:
         return False
     if seabreeze_backend() is not None:
         return True
-    if IS_LINUX or not install or os.environ.get("LIGHTKEEPER_NO_INSTALL") == "1":
+    if IS_LINUX or getattr(sys, "frozen", False) or not install or os.environ.get("LIGHTKEEPER_NO_INSTALL") == "1":
         return False
     import subprocess
     exe = Path(sys.executable)
@@ -181,8 +198,34 @@ def shutdown_sdk():
         _SDK = None
 
 
-OCEAN_VID = 0x2457
-USB650_PID = 0x1014
+def _drain_usb_device(device, log=None) -> int:
+    import usb.core
+    import usb.util
+
+    total = 0
+    claimed = None
+    try:
+        intf = device.get_active_configuration()[(0, 0)]
+        usb.util.claim_interface(device, intf.bInterfaceNumber)
+        claimed = intf.bInterfaceNumber
+        for endpoint in intf:
+            if usb.util.endpoint_direction(endpoint.bEndpointAddress) != usb.util.ENDPOINT_IN:
+                continue
+            for _ in range(64):
+                try:
+                    n = len(endpoint.read(16384, timeout=25))
+                except usb.core.USBTimeoutError:
+                    break
+                total += n
+                if log and n:
+                    log(f"USB {device.idProduct:#06x} endpoint {endpoint.bEndpointAddress:#04x}: discarded {n} stale bytes")
+    except Exception:
+        pass  # Unconfigured, detached, or already held by another process.
+    finally:
+        if claimed is not None:
+            _try(lambda: usb.util.release_interface(device, claimed))
+        _try(lambda: usb.util.dispose_resources(device))
+    return total
 
 
 def drain_usb(log=None) -> int:
@@ -196,31 +239,8 @@ def drain_usb(log=None) -> int:
         return 0
     import libusb_package
     import usb.core
-    import usb.util
-    total = 0
-    for d in usb.core.find(find_all=True, idVendor=OCEAN_VID, backend=libusb_package.get_libusb1_backend()) or ():
-        claimed = None
-        try:
-            intf = d.get_active_configuration()[(0, 0)]
-            usb.util.claim_interface(d, intf.bInterfaceNumber); claimed = intf.bInterfaceNumber
-            for ep in intf:
-                if usb.util.endpoint_direction(ep.bEndpointAddress) != usb.util.ENDPOINT_IN:
-                    continue
-                for _ in range(64):
-                    try:
-                        n = len(ep.read(16384, timeout=25))
-                    except usb.core.USBTimeoutError:
-                        break
-                    total += n
-                    if log and n:
-                        log(f"USB {d.idProduct:#06x} endpoint {ep.bEndpointAddress:#04x}: discarded {n} stale bytes")
-        except Exception:
-            pass
-        finally:
-            if claimed is not None:
-                _try(lambda: usb.util.release_interface(d, claimed))
-            _try(lambda: usb.util.dispose_resources(d))
-    return total
+    return sum(_drain_usb_device(d, log) for d in (usb.core.find(
+        find_all=True, idVendor=OCEAN_VID, backend=libusb_package.get_libusb1_backend()) or ()))
 
 
 def _od_open_names(api):
@@ -268,11 +288,15 @@ def _model_key(name: str) -> str:
     return "".join(sorted(c for c in str(name).upper() if c.isalnum()))
 
 
-def _usb650_handles(sb):
-    """Find only USB650 devices before constructing handles that can reset a device."""
+def _usb_devices(sb, product):
     import usb.core
 
-    for dev in usb.core.find(find_all=True, idVendor=OCEAN_VID, idProduct=USB650_PID, backend=sb["libusb"]):
+    return usb.core.find(find_all=True, idVendor=OCEAN_VID, idProduct=product, backend=sb["libusb"])
+
+
+def _usb650_handles(sb):
+    """Find only USB650 devices before constructing handles."""
+    for dev in _usb_devices(sb, USB650_PID):
         yield sb["usb_handle"](dev)
 
 
@@ -330,10 +354,67 @@ def device_label(model: str, serial: str, backend: str) -> str:
     return f"{name or 'Ocean spectrometer'}  [{serial or 'serial read after connect'}]  ({backend})"
 
 
-def list_devices(include_sim: bool = True):
+def paired_device_role(label: str) -> str | None:
+    """Identify the paired setup tab for a device label from list_devices()."""
+    model = str(label).split("  [", 1)[0].removesuffix(" simulator")
+    return next((role for _, name, role in PAIRED_BACKENDS.values() if _model_key(model) == _model_key(name)), None)
+
+
+def _paired_device_choices(roles):
+    sb = seabreeze_backend()
+    if sb is None:
+        return [], f"SeaBreeze USB libraries could not load: {seabreeze_error()}"
+    choices = []
+    errors = []
+    for backend, (product, model, role) in PAIRED_BACKENDS.items():
+        if role not in roles:
+            continue
+        found = False
+        try:
+            for raw in _usb_devices(sb, product):
+                device = None
+                try:
+                    _drain_usb_device(raw)
+                    device = sb["device_class"](sb["usb_handle"](raw))
+                    if product == USB650_PID:
+                        _open_usb650(device, device.open)
+                    else:
+                        device.open()
+                    serial = str(device.serial_number).strip()
+                    if not serial or serial == "?":
+                        raise RuntimeError("the device did not return its serial")
+                    choices.append((f"{backend}:{serial}", device_label(model, serial, "seabreeze")))
+                    found = True
+                except Exception as error:
+                    errors.append(f"{model} could not open: {error}. Check its USB driver and close other acquisition software.")
+                    found = True  # It was detected, despite the failure to open it.
+                finally:
+                    if device is not None:
+                        _try(device.close)
+        except Exception as error:
+            errors.append(f"{model} USB discovery failed: {error}")
+            continue
+        if not found:
+            errors.append(f"{model} was not detected")
+    return choices, "; ".join(errors) or None
+
+
+def list_devices(include_sim: bool = True, *, paired: bool = False, roles=None):
     """[(id, label)], error string or None. Do not call while a device is open.
     id: "od:<serial>" for OceanDirect (an int if its serial could not be read), "sb:<serial>" for seabreeze, SIM_ID for the
-    simulator. Serials, not OceanDirect's integer ids: those change at every rescan, and seabreeze's search is one."""
+    simulator. Paired devices use '<product-specific backend>:<serial>' and have two simulator choices.
+    Pass roles=('maya',) or roles=('usb650',) to scan only that product while the other instrument is open."""
+    if paired:
+        roles = {role for _, _, role in PAIRED_BACKENDS.values()} if roles is None else set(roles)
+        if not roles:
+            return [], None
+        choices, error = ([], None) if simulator_only() else _paired_device_choices(roles)
+        if include_sim:
+            if "maya" in roles:
+                choices.append((SIM_ID, device_label("Maya2000 Pro simulator", "SIM0001", "synthetic")))
+            if "usb650" in roles:
+                choices.append((SIM_USB650_ID, device_label("USB650 simulator", SIM_USB650_SERIAL, "synthetic")))
+        return choices, error
     if simulator_only():
         return ([(SIM_ID, SIM_LABEL)] if include_sim else []), None
     out, errs, seen, models = [], [], set(), {}
@@ -363,8 +444,14 @@ def open_device(dev_id, edc: bool = True, nlc: bool = True):
     """Open a device by the id list_devices() gave."""
     if dev_id == SIM_ID:
         return SimDevice()
+    if dev_id == SIM_USB650_ID:
+        return SimDevice(usb650=True)
     if simulator_only():
         raise RuntimeError("Only the synthetic spectrometer is available in simulator mode.")
+    if isinstance(dev_id, str):
+        backend, _, serial = dev_id.partition(":")
+        if backend in PAIRED_BACKENDS:
+            return SeaBreezeDevice(serial, edc, nlc, backend=backend)
     if isinstance(dev_id, str) and dev_id.startswith(SB_PREFIX):
         return SeaBreezeDevice(dev_id[len(SB_PREFIX):], edc, nlc)
     if isinstance(dev_id, str) and dev_id.startswith(OD_PREFIX):
@@ -377,6 +464,14 @@ def open_by_serial(serial: str, edc: bool = True, nlc: bool = True, hint_id: int
     """Open the spectrometer with this serial number (device ids are per-process, serials are not).
     'SIM...' opens the simulator. Re-enumerates USB, so it also works after the device was unplugged and replugged.
     Raises RuntimeError if no attached device has that serial."""
+    if len(backends) == 1 and backends[0] in PAIRED_BACKENDS:
+        if not serial:
+            raise RuntimeError("A paired hardware stream requires its spectrometer serial")
+        if simulator_only():
+            raise RuntimeError("Only synthetic spectrometers are available in simulator mode")
+        return SeaBreezeDevice(str(serial), edc, nlc, backend=backends[0])
+    if str(serial).upper() == SIM_USB650_SERIAL:
+        return SimDevice(usb650=True)
     if not serial or str(serial).upper().startswith("SIM"):
         return SimDevice()
     if simulator_only():
@@ -422,6 +517,22 @@ def _try(f, default=None):
         return f()
     except Exception:
         return default
+
+
+def _maya_wavelengths(feature) -> np.ndarray:
+    """Read the Maya's factory polynomial when a coefficient fills its entire 15-byte EEPROM field."""
+    coefficients = []
+    for slot in range(1, 5):
+        feature.protocol.send(0x05, slot)
+        reply = feature.protocol.receive(size=64, mode="low_speed")
+        if len(reply) != 17 or reply[:2] != bytes((0x05, slot)):
+            raise RuntimeError(f"Invalid Maya wavelength calibration response for EEPROM slot {slot}")
+        coefficients.append(float(reply[2:].split(b"\x00", 1)[0].decode("ascii")))
+    pixels = np.arange(feature._spectrum_length, dtype=np.float64)
+    wavelengths = np.polynomial.polynomial.polyval(pixels, coefficients)
+    if not np.all(np.isfinite(wavelengths)):
+        raise RuntimeError("The Maya reported non-finite wavelength calibration coefficients")
+    return wavelengths
 
 
 class OceanDevice:
@@ -506,13 +617,17 @@ class SeaBreezeDevice:
     Electric-dark and nonlinearity corrections are used only where seabreeze supports them; what was used is recorded."""
     simulated = False
 
-    def __init__(self, serial: str, edc: bool = True, nlc: bool = True):
+    def __init__(self, serial: str, edc: bool = True, nlc: bool = True, *, backend: str = "seabreeze"):
         sb = seabreeze_backend()
         if sb is None:
             raise RuntimeError(f"seabreeze is not available: {seabreeze_error()}")
         self.sb_version = sb["version"]
         self.sdk_root = sb["root"]
-        if IS_LINUX:
+        self.backend = backend
+        self.paired = backend in PAIRED_BACKENDS
+        if self.paired:
+            self.spec = self._open_paired(sb, str(serial))
+        elif IS_LINUX:
             open_error = None
             for handle in _usb650_handles(sb):
                 device = sb["factory"](handle)
@@ -531,12 +646,15 @@ class SeaBreezeDevice:
         else:
             self.spec = sb["Spectrometer"].from_serial_number(str(serial))
         try:
-            self.serial = str(self.spec.serial_number); self.model = str(self.spec.model)
-            self.device_id = SB_PREFIX + self.serial
+            self.serial = str(self.spec.serial_number).strip(); self.model = str(self.spec.model)
+            self.device_id = f"{backend}:{self.serial}" if self.paired else SB_PREFIX + self.serial
             self.wavelengths = np.asarray(self.spec.wavelengths(), dtype=np.float64)
             self.sdk_min_us, sdk_max = map(int, self.spec.integration_time_micros_limits)
             self.legacy = self.model.upper() == "USB650"
             self.min_us = self.sdk_min_us
+            if self.paired and not self.legacy:
+                self.min_us = max(MAYA_FLOOR_US, self.sdk_min_us)
+                sdk_max -= 1  # pyseabreeze's OOI bound is exclusive.
             self.max_us = min(sdk_max, 60_000_000)
             self.max_counts = float(_try(lambda: self.spec.max_intensity, 65535.0) or 65535.0)
             self.levels = levels(self.max_counts)
@@ -553,6 +671,29 @@ class SeaBreezeDevice:
             _try(self.spec.close)
             raise
 
+    def _open_paired(self, sb, serial):
+        product, model, _ = PAIRED_BACKENDS[self.backend]
+        last_error = None
+        for raw in _usb_devices(sb, product):
+            device = spec = None
+            try:
+                _drain_usb_device(raw)
+                device = sb["device_class"](sb["usb_handle"](raw))
+                if product == USB650_PID:
+                    spec = _open_usb650(device, lambda: sb["Spectrometer"](device))
+                else:
+                    spec = sb["maya_spectrometer"](device)
+                if str(spec.serial_number).strip() == serial:
+                    return spec
+            except Exception as error:
+                last_error = error
+            if spec is not None:
+                _try(spec.close)
+            elif device is not None:
+                _try(device.close)
+        detail = f": {last_error}" if last_error is not None else ""
+        raise RuntimeError(f"{model} {serial} is unavailable{detail}") from last_error
+
     def _proto(self):
         return self.spec._dev.f.spectrometer.protocol
 
@@ -568,8 +709,12 @@ class SeaBreezeDevice:
 
     def set_corrections(self, edc, nlc):
         f = self.spec._dev.f.spectrometer
-        has_dark = bool(len(getattr(f, "_dark_pixel_indices", ()) or ())) and not self.legacy
-        has_nlc = getattr(self.spec._dev.f, "nonlinearity_coefficients", None) is not None and not self.legacy
+        if self.paired:
+            has_dark = bool(self.spec._dp) and not self.legacy
+            has_nlc = self.spec._nc is not None and not self.legacy
+        else:
+            has_dark = bool(len(getattr(f, "_dark_pixel_indices", ()) or ())) and not self.legacy
+            has_nlc = getattr(self.spec._dev.f, "nonlinearity_coefficients", None) is not None and not self.legacy
         self.edc = bool(edc) if has_dark else None
         self.nlc = bool(nlc) if has_nlc else None
 
@@ -600,7 +745,7 @@ class SeaBreezeDevice:
         return None
 
     def info(self) -> dict:
-        return dict(kind="seabreeze", backend=f"pyseabreeze {self.sb_version}", device_id=self.device_id, serial=self.serial,
+        info = dict(kind=self.backend, backend=f"pyseabreeze {self.sb_version}", device_id=self.device_id, serial=self.serial,
                     model=self.model, pixels=int(len(self.wavelengths)), sdk_root=self.sdk_root, api_version=self.sb_version,
                     wl_first=float(self.wavelengths[0]), wl_last=float(self.wavelengths[-1]),
                     sdk_min_int_us=self.sdk_min_us, min_int_us_used=self.min_us, max_int_us=self.max_us,
@@ -609,6 +754,10 @@ class SeaBreezeDevice:
                     temperature_source="none (no readable sensor on this device)", nonlinearity_coeffs=None,
                     native_max_counts=self.max_counts, saturation_level_counts=self.levels["sat"],
                     raw_read="packet-aligned 4097-byte frame (USB650)" if self.legacy else "seabreeze intensities()")
+        if self.paired and not self.legacy:
+            info.update(wavelength_source="Maya EEPROM slots 1–4, native SeaBreeze pixel order",
+                        seabreeze_saturation_scale=float(self.spec.f.spectrometer._normalization_value))
+        return info
 
     def close(self):
         _try(self.spec.close)
@@ -621,33 +770,40 @@ class SimDevice:
     placed on a deliberately mis-calibrated axis (true = device + 0.30 nm + 2e-7 (p-1000)^2) so calibration has work."""
     simulated = True
 
-    def __init__(self, *a, **k):
-        p = np.arange(2068)
+    def __init__(self, *, usb650: bool = False):
+        self.usb650 = usb650
+        p = np.arange(2048 if usb650 else 2068)
         self.pixels = p
-        self.wavelengths = 199.997 + 0.4755 * p - 1.389e-5 * p ** 2 - 8.26e-11 * p ** 3
+        if usb650:
+            self.wavelengths = 340.0 + 0.347 * p - 7e-6 * p ** 2
+        else:
+            self.wavelengths = 199.997 + 0.4755 * p - 1.389e-5 * p ** 2 - 8.26e-11 * p ** 3
         self.true_wl = self.wavelengths + 0.30 + 2e-7 * (p - 1000.0) ** 2
         w = self.true_wl
         veg = 0.05 + 0.08 * np.exp(-((w - 550) / 40) ** 2) + 0.45 / (1 + np.exp(-(w - 715) / 12))
         sun = np.exp(-((w - 650) / 260) ** 2) * (w > 330)
         self.sky = veg * sun * (1 - 0.7 * np.exp(-((w - 760.4) / 0.9) ** 2)) * (1 - 0.2 * np.exp(-((w - 687.3) / 1.0) ** 2))
         self.hot = np.zeros(len(p)); self.hot[[202, 449, 1646]] = [4300, 4500, 4800]
-        self.sdk_min_us, self.min_us, self.max_us = 7200, 8000, 65_000_000
+        self.sdk_min_us, self.min_us, self.max_us = (3000, 3000, 60_000_000) if usb650 else (7200, 8000, 65_000_000)
         self.int_us = 100_000
         self.edc = self.nlc = True
-        self.serial, self.model = "SIM0001", "Simulator"
-        self.rng = np.random.default_rng(1)
+        self.serial, self.model = (SIM_USB650_SERIAL, "USB650 simulator") if usb650 else ("SIM0001", "Simulator")
+        self.rng = np.random.default_rng(2 if usb650 else 1)
         self.t0 = time.perf_counter()
         self.temperature_source = "simulated" if os.environ.get("LIGHTKEEPER_SIM_TEMPERATURE", "1") != "0" else ""
         self.mode = "sky"
         self.lamp_lines = None   # (wl array, rel array)
-        self.max_counts = 65535.0
+        self.max_counts = 4095.0 if usb650 else 65535.0
         self.levels = levels(self.max_counts)
 
     def set_corrections(self, edc, nlc):
         self.edc, self.nlc = bool(edc), bool(nlc)
 
     def set_int(self, us):
-        self.int_us = int(min(max(int(us), self.min_us), self.max_us)); return self.int_us
+        self.int_us = int(min(max(int(us), self.min_us), self.max_us))
+        if self.usb650:
+            self.int_us = (self.int_us // 1000) * 1000
+        return self.int_us
 
     def scan(self):
         ti = self.int_us / 1e6
@@ -663,8 +819,10 @@ class SimDevice:
             for l0, r in zip(wl, rel):
                 prof += r * np.exp(-0.5 * ((self.true_wl - l0) / 0.55) ** 2)
             y = y + 6.0e5 * ti * prof
+        scale = self.max_counts / 65535.0
+        y *= scale
         y = y + self.rng.normal(0, 1, y.size) * np.sqrt(np.abs(y) + 25)
-        return np.minimum(y, 61380.0)
+        return np.minimum(y, 61380.0 * scale)
 
     def temperature_c(self):
         if not self.temperature_source:

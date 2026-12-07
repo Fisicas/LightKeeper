@@ -48,41 +48,58 @@ at a forest edge, with the vegetation red edge near 700 nm and both branches of 
   stored with each run.
 
 <p align="center">
-  <img src="docs/images/screenshot-spectrum.png" alt="Spectrum tab during a recording: the live daylight scan, the wavelength-colour strip and the recent slots" width="100%">
+  <img src="docs/images/screenshot-paired-overlay.png" alt="Normalized overlay of recorded December 4 daylight spectra. The green Maya2000 Pro forest trace peaks in the near infrared and the yellow USB650 sky trace peaks in the visible." width="100%">
 </p>
 <p align="center">
-  <img src="docs/images/screenshot-waterfall.png" alt="Waterfall tab: spectral shape over one recorded day, trimmed automatically to usable daylight" width="49%">
-  <img src="docs/images/screenshot-schedule.png" alt="Schedule tab: solar elevation, dark sets, recording window and burst times for a run from nautical dawn to nautical dusk, shown for an example site" width="49%">
+  <img src="docs/images/screenshot-paired-maya.png" alt="Maya2000 Pro raw-count waterfall of six minutes of forest daylight" width="49%">
+  <img src="docs/images/screenshot-paired-usb650.png" alt="USB650 raw-count waterfall of six minutes of sky daylight" width="49%">
 </p>
+
+The screenshots show recorded forest and sky daylight from December 4, 2026. The overlay uses two unsaturated slots
+whose midpoints are 0.334 s apart. The waterfalls show the native stored counts over the same six-minute interval.
+[Screenshot provenance](docs/images/paired-screenshot-provenance.md)
 
 ## Supported spectrometers
 
-LightKeeper finds Ocean spectrometers on USB through two backends. It tries Ocean Insight's **OceanDirect SDK** first. Then
-**seabreeze** adds the legacy models OceanDirect does not open, such as the **USB650**. It has been run on a **Maya2000 Pro**
-(OceanDirect) and a **USB650** (seabreeze). Other models should work, but are untested; please open an issue with what you try.
-If more than one is attached, it opens the one used last; pick another in the Spectrometer list to switch.
+LightKeeper can record a **Maya2000 Pro** and a **USB650** concurrently. With both connected on startup, LightKeeper opens
+the dual-spectrometer workspace automatically. Each instrument has its own setup, fiber metadata, live view, and recorder.
+The single-spectrometer workspace supports OceanDirect and SeaBreeze for compatible Ocean spectrometers.
 
-- **seabreeze on Windows:** if it is not installed, the window installs it once into `%LOCALAPPDATA%\LightKeeper\deps`, leaving the Python
-  environment unchanged. This needs internet access the first time. Saturation and exposure thresholds scale to each
-  detector's range: 60,000 counts on 16-bit, 3,749 on the 12-bit USB650.
+- **SeaBreeze on Windows:** the Windows installer includes SeaBreeze, libusb, and the USB drivers for the two paired models.
+  Saturation and exposure thresholds scale to each detector's count range.
 
 - **OceanView:** this is Ocean Insight's own acquisition software, and LightKeeper does not need it. Close OceanView
   before starting LightKeeper, because only one program can hold a USB spectrometer.
 - **Not supported:** network-attached devices and spectrometers from other makers.
-- **Simulator:** a built-in synthetic spectrometer lets you try the whole workflow without hardware.
+- **Simulator:** use the two built-in synthetic spectrometers to try the paired workflow without hardware.
+
+## Recording with two spectrometers
+
+1. Connect both devices, attach the recording drive, and open LightKeeper. The Maya2000 Pro and USB650 tabs each contain
+   the device's setup and plots. To open these tabs without hardware, use **More → Dual-spectrometer workspace…**.
+2. Choose **Save in** on the recording drive. Set the shared label, site, schedule, and slot length on either tab.
+   Set the fiber ID and geometry, integration, corrections, and dark settings on each instrument tab.
+3. Click **Start both…**. Follow each tab's cover and uncover prompts. The instruments collect concurrently on their
+   own time grids derived from the shared slot cadence. The app records host timestamps and does not hardware-trigger the devices.
+4. Select **Normalized overlay** to show both spectra. Maya is green and USB650 is yellow by default. Use either color button
+   to customize the curves. The app divides each curve by its largest positive displayed count on its native
+   wavelength grid. The plot respects each tab's hidden-channel settings and shows both acquisition times.
+5. Click **Stop both** and complete any post-run darks. Wait for both recorders to finish and eject the drive in Windows.
+   To review the same run from another computer, choose **Paired runs → Open recorded pair…** and select `dual_run.json`.
+   The manifest uses relative folders for `maya` and `usb650`. Their raw HDF5 spectra and per-day files remain separate.
+   The archived overlay selects nearby displayed slots by timestamp and reports the time difference when both are available.
+
+The paired workspace uses SeaBreeze for both instruments. The Maya wavelength grid and detector count scale can differ
+from an OceanDirect run. Resume uses the stored backend and detector axis to protect each existing run.
 
 ## Quick start
 
-For Linux, follow the [Ubuntu setup and USB instructions](docs/linux.md). On Windows you need the following.
+On a 64-bit Intel or AMD PC running Windows 10 or 11, download `LightKeeper-0.6.0-Windows-x64-Setup.exe` and double-click it.
+Setup includes the private Python runtime and USB drivers for the Maya2000 Pro and USB650.
+[Latest GitHub release](https://github.com/Fisicas/LightKeeper/releases/latest)
+See [Windows setup](docs/windows.md) or the [Ubuntu setup and USB instructions](docs/linux.md).
 
-- Windows 10 or 11;
-- Python 3.12 with PySide6, NumPy, SciPy, Matplotlib and h5py;
-- the [OceanDirect SDK](https://www.oceaninsight.com/) installed at its default location, or wherever
-  `OCEANDIRECT_HOME` points (for OceanDirect models such as the Maya2000 Pro; a USB650 needs only the Windows USB driver
-  OceanView installs, plus seabreeze, which LightKeeper installs itself).
-
-1. **Launch.** Double-click `Launch_LightKeeper.cmd`. It uses `LIGHTKEEPER_PYTHON`, or else the first `pythonw.exe` on PATH.
-   For a Start menu or desktop shortcut, `LightKeeper.ico` in the same folder is the app's icon.
+1. **Launch.** Open **LightKeeper** from the Start menu on Windows.
    Launching it again restores and brings forward the existing window, including any open question. Only one window opens per
    settings home (`LIGHTKEEPER_HOME`, or the default local app-data folder); background recording continues independently.
 2. **Live view.** Connect, start the live view, aim the fiber and check the exposure.
@@ -97,20 +114,20 @@ For Linux, follow the [Ubuntu setup and USB instructions](docs/linux.md). On Win
 | Run folder | `LIGHTKEEPER_DATA_ROOT` | `Documents\LightKeeper Runs` |
 | Site (lat, lon) | `LIGHTKEEPER_SITE`, for example `51.48,-0.0` | 0, 0. Set this before scheduling on sun events. |
 | Time zone for names and schedules | `LIGHTKEEPER_TZ`, an IANA name | `America/New_York` |
-| Python | `LIGHTKEEPER_PYTHON` | first `pythonw.exe` on PATH |
+| Python for a source checkout | `LIGHTKEEPER_PYTHON` | first `pythonw.exe` on PATH |
 | Open the spectrometer on start | `LIGHTKEEPER_AUTOCONNECT` (`0` = off) | on |
 
 The window remembers the last run folder and site you used. Windows drive identity lets it find the folder after a drive letter changes.
 
-If your Start menu shortcut uses an update wrapper, it can fast-forward the installed Git checkout before opening LightKeeper.
-Close any idle window before reopening it so the new version starts. `Launch_LightKeeper.cmd` opens the files in its own folder.
-For a direct Git checkout that follows `origin/main`, run `git pull --ff-only` while LightKeeper and its recorder are idle.
+Install a new Windows build after finishing any open runs and closing the window. For a source checkout, use
+`Launch_LightKeeper.cmd` with Python 3.12 and the required dependencies.
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
 | [Manual](docs/manual.md) | window, run sequence, file format, calibration, sun scheduling, background recorder and resume |
+| [Windows setup](docs/windows.md) | installation, USB drivers, and Windows build instructions |
 | [Linux setup](docs/linux.md) | Ubuntu dependencies, USB backends, launcher and recovery |
 | [Changelog](CHANGELOG.md) | release notes |
 | [Third-party notices](THIRD_PARTY.md) | OceanDirect SDK, NIST ASD data |

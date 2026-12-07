@@ -12,6 +12,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,8 @@ def spawn_detached(args: list[str], log_path: Path | None = None, *,
 
 
 def entry_args(*extra: str) -> list[str]:
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *extra]
     return [gui_python(), "-X", "utf8", str(ENTRY), *extra]
 
 
@@ -268,9 +271,16 @@ def open_runs(*, include_unavailable: bool = False) -> list[dict]:
     return sorted(out.values(), key=lambda r: (r.get("registered") or "", r["run_dir"]))
 
 
+@lru_cache(maxsize=1)
+def supervisor_host_id() -> str:
+    return hashlib.sha256(socket.gethostname().casefold().encode("utf-8")).hexdigest()
+
+
 def supervisor_alive(run_dir: Path) -> bool:
     s = read_json(Path(run_dir) / "supervisor.json")
-    return bool(s and pid_alive(s.get("pid"), started=s.get("started")))
+    host = supervisor_host_id()
+    return bool(isinstance(s, dict) and s.get("host_id", host) == host
+                and pid_alive(s.get("pid"), started=s.get("started")))
 
 
 # ---------------------------------------------------------------- migration of old startup entries

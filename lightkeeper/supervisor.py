@@ -20,7 +20,8 @@ from pathlib import Path
 from .procs import (EXIT_DONE, EXIT_INTERRUPTED, EXIT_NO_DEVICE, EXIT_REFUSED, IS_WIN,
                     app_home, current_series_day, entry_args, pid_alive, read_json, recovery_deadline,
                     remove_legacy_logon_entries, restart_phase_ok, session_path,
-                    supervisor_lock, watchdog_candidates, watchdog_clear, watchdog_off, write_json_atomic)
+                    supervisor_alive, supervisor_host_id, supervisor_lock, watchdog_candidates, watchdog_clear,
+                    watchdog_off, write_json_atomic)
 
 BACKOFF_S = [5, 10, 20, 40, 60]
 MAX_CRASHES, CRASH_WINDOW_S = 6, 600
@@ -61,7 +62,7 @@ def main(argv=None) -> int:
             say("run closed or unknown; nothing to do"); return EXIT_REFUSED
         serial = serial or st.get("serial", "")
         sup = read_json(run_dir / "supervisor.json")
-        if sup and pid_alive(sup.get("pid"), started=sup.get("started")) and int(sup["pid"]) != os.getpid():
+        if sup and sup.get("pid") != os.getpid() and supervisor_alive(run_dir):
             say(f"another supervisor (pid {sup['pid']}) already looks after this run"); return EXIT_REFUSED
         sess = read_json(session_path(serial))
         if sess and pid_alive(sess.get("pid"), started=sess.get("started")):
@@ -92,7 +93,8 @@ def main(argv=None) -> int:
     k = 0
     while True:
         if run_dir is not None:
-            write_json_atomic(run_dir / "supervisor.json", dict(pid=os.getpid(), started=dt.datetime.now().isoformat()))
+            write_json_atomic(run_dir / "supervisor.json", dict(pid=os.getpid(), started=dt.datetime.now().isoformat(),
+                                                               host_id=supervisor_host_id()))
         cmd = entry_args("--recorder", *child_args)
         say("launch", cmd)
         kw = dict(creationflags=0x08000000) if IS_WIN else {}
@@ -122,7 +124,7 @@ def main(argv=None) -> int:
         child_args = ["--resume-source", "supervisor_restart", "--resume", str(run_dir)]
     if run_dir is not None:
         sup = read_json(run_dir / "supervisor.json")
-        if sup and int(sup.get("pid", -1)) == os.getpid():
+        if sup and sup.get("pid") == os.getpid() and sup.get("host_id") == supervisor_host_id():
             try:
                 (run_dir / "supervisor.json").unlink()
             except FileNotFoundError:

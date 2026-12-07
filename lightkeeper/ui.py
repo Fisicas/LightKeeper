@@ -298,9 +298,11 @@ SETUP_MIN_W, SETUP_MAX_W = 392, 520      # the setup panel: wide enough for its 
 
 
 class Window(Q.QMainWindow):
-    def __init__(self, auto_confirm: bool = False, progress=None):
+    def __init__(self, auto_confirm: bool = False, progress=None, *, workspace=None, stream_key=None):
         """progress(step): optional, told what is starting (the splash); events are not processed until the timers below can run."""
         super().__init__()
+        self.workspace = workspace
+        self.stream_key = stream_key
         self._started = progress is None          # a splash calls startup_finished() once it has closed
         progress = progress or (lambda step: None)
         progress(1)
@@ -310,6 +312,8 @@ class Window(Q.QMainWindow):
             self.settings = QtCore.QSettings(str(app_home() / "settings.ini"), QtCore.QSettings.Format.IniFormat)
         else:
             self.settings = QtCore.QSettings("LightKeeper", "LightKeeper")
+        if self.stream_key:
+            self.settings.beginGroup(f"instruments/{self.stream_key}")
         self.engine = Engine(); self.engine.start(); self._holds_device = False
         self.state = "DISCONNECTED"; self.info = {}; self.wl_dev = None; self.axis = None; self.axis_label = "device axis"
         self.latest = None; self.latest_int = None; self.latest_t = None; self.darks = {}; self.valid = None; self.hot = None
@@ -345,13 +349,14 @@ class Window(Q.QMainWindow):
         self.setAcceptDrops(True); Q.QApplication.instance().installEventFilter(self)
         self.exp_mode.setCurrentIndex(1); self.int_spin.setValue(LIVE_START_MS)
         progress(2)
-        self._apply_previous_setup()
+        if self.workspace is None:
+            self._apply_previous_setup()
         if self.cb_weather.isChecked():
             QtCore.QTimer.singleShot(8000, self._weather_sweep)     # runs that closed while no window was open
         progress(3)
         self.timer = QtCore.QTimer(self); self.timer.timeout.connect(self._poll); self.timer.start(50)
         self.slow = QtCore.QTimer(self); self.slow.timeout.connect(self._slow_tick); self.slow.start(1000)
-        if not self._try_attach():
+        if self.workspace is None and not self._try_attach():
             self._refresh_devices()
             self._when_started(lambda: QtCore.QTimer.singleShot(700, self._offer_resume))
         self._when_started(self._read_background_notices)
@@ -375,11 +380,15 @@ class Window(Q.QMainWindow):
         self.progress = Q.QProgressBar(); self.progress.setMaximumWidth(260); self.progress.setVisible(False)
         self.statusBar().addPermanentWidget(self.progress)
         self.clock_lbl = Q.QLabel(""); self.statusBar().addPermanentWidget(self.clock_lbl)
-        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+B"), self, activated=self._toggle_setup)
-        QtGui.QShortcut(QtGui.QKeySequence("F11"), self, activated=self._toggle_full)
+        setup_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+B"), self, activated=self._toggle_setup)
+        if self.workspace is None:
+            QtGui.QShortcut(QtGui.QKeySequence("F11"), self, activated=self._toggle_full)
         self._exit_full_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Escape"), self, activated=self._toggle_full)
         self._exit_full_shortcut.setEnabled(False)
-        QtGui.QShortcut(QtGui.QKeySequence("Ctrl+S"), self, activated=self._save_spectrum)
+        save_shortcut = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+S"), self, activated=self._save_spectrum)
+        if self.workspace is not None:
+            for shortcut in (setup_shortcut, save_shortcut):
+                shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._set_setup_visible(self.settings.value("setup_visible", True, type=bool), remember=False)
         self._set_state("DISCONNECTED")
 
@@ -561,11 +570,14 @@ class Window(Q.QMainWindow):
         m.addAction("Open a recorded run (read-only)…", self._open_recorded_run)
         self.a_late_dark = m.addAction("Add covered dark to a finished run…", self._add_late_dark)
         m.addAction("Fetch weather for a run…", self._weather_dialog)
-        if (sys.platform == "win32" or importlib.util.find_spec("spectrometer_app") or os.environ.get("SPECTROMETER_LIVE_SOURCE") or
-                self.settings.value("spectrometer_live_source", "")):
+        if self.workspace is None and (sys.platform == "win32" or importlib.util.find_spec("spectrometer_app") or
+                                       os.environ.get("SPECTROMETER_LIVE_SOURCE") or
+                                       self.settings.value("spectrometer_live_source", "")):
             m.addAction("Open CzernyScope…", self._open_spectrometer_live)
         self.a_close_rec = m.addAction("Close the recorded run", self._close_recorded_run); self.a_close_rec.setEnabled(False)
         m.addSeparator()
+        if self.workspace is None:
+            self.a_dual_workspace = m.addAction("Dual-spectrometer workspace…")
         m.addAction("Open log folder", lambda: QtGui.QDesktopServices.openUrl(
             QtCore.QUrl.fromLocalFile(str(app_home() / "logs"))))
         m.addAction("About LightKeeper", self._about)
@@ -714,6 +726,9 @@ class Window(Q.QMainWindow):
         self.geom_edit = Q.QLineEdit(""); self.geom_edit.setPlaceholderText("e.g. 50 um fiber + diffuser, facing south"); f.addRow("Geometry", self.geom_edit)
         self.geom_edit.setCursorPosition(0)
         self.notes_edit = Q.QLineEdit(""); self.notes_edit.setPlaceholderText("Sky, window, anything unusual"); f.addRow("Notes", self.notes_edit)
+        self.fiber_edit = Q.QLineEdit("")
+        self.fiber_edit.setPlaceholderText("Fiber label, asset ID or serial number")
+        f.addRow("Fiber ID", self.fiber_edit)
         # 0.3.1 structured setup; a spin box at its minimum shows "not set" and is stored as None
         self.diff_edit = Q.QLineEdit(""); self.diff_edit.setPlaceholderText("Diffuser make, model or your label"); f.addRow("Diffuser", self.diff_edit)
         self.setup_spins = {}
@@ -1096,6 +1111,7 @@ class Window(Q.QMainWindow):
             self.cb_background.setChecked(bool(p.get("auto_background", True)))
             self.cb_sky_background.setChecked(bool(p.get("early_sky_background", False)))
             put("geometry", self.geom_edit.setText); put("notes", self.notes_edit.setText); put("diffuser_id", self.diff_edit.setText)
+            self.fiber_edit.setText(str(p.get("fiber_id") or ""))
             for k, s in self.setup_spins.items():
                 if k in p:
                     s.setValue(s.minimum() if p[k] is None else float(p[k]))
@@ -1164,6 +1180,9 @@ class Window(Q.QMainWindow):
         self._set_setup_visible(self.setup.isHidden())
 
     def _toggle_full(self):
+        if self.workspace is not None:
+            self.workspace.toggle_full()
+            return
         if not self.isFullScreen():
             self.showFullScreen()
         elif self._full_from_maximized:
@@ -1525,6 +1544,9 @@ class Window(Q.QMainWindow):
             self._when_started(self._queue_dark_prompt)
 
     def _refresh_devices(self):
+        if self.workspace is not None:
+            self.workspace.refresh_devices()
+            return
         if self._spectrometer_live_open():
             self.statusBar().showMessage("Close CzernyScope before refreshing devices.", 10000)
             return
@@ -1542,6 +1564,8 @@ class Window(Q.QMainWindow):
             self.statusBar().showMessage("Close CzernyScope before connecting here.", 10000)
             return
         if self.state == "DISCONNECTED":
+            if self.dev_combo.currentData() is None:
+                return
             self._pending_connect = time.time()
             self.engine.send("connect", self.dev_combo.currentData(), self.cb_edc.isChecked(), self.cb_nlc.isChecked())
         else:
@@ -1896,6 +1920,7 @@ class Window(Q.QMainWindow):
                        dark_s_per_int=self.dark_s.value(), pre_darks=self.cb_pre.isChecked(),
                        post_darks=self.cb_post.isChecked(), site_lat=self.lat.value(), site_lon=self.lon.value(),
                        auto_resume_logon=self.cb_logon.isChecked(), diffuser_id=self.diff_edit.text().strip(),
+                       fiber_id=self.fiber_edit.text().strip(),
                        window_state=self.window_cb.currentText(), setup_photo=self.photo_edit.text().strip(),
                        **{k: (None if s.value() <= s.minimum() else s.value()) for k, s in self.setup_spins.items()})
 
@@ -1914,6 +1939,9 @@ class Window(Q.QMainWindow):
         return box.clickedButton() is bo
 
     def _start_run(self):
+        if self.workspace is not None:
+            self.workspace.start_pair()
+            return
         self._commit_output_location()
         plan = self._plan()
         if not plan.out_dir:
@@ -1992,18 +2020,25 @@ class Window(Q.QMainWindow):
             t0 = time.time()
             while self.engine.state != "DISCONNECTED" and time.time() - t0 < 20:
                 Q.QApplication.processEvents(); time.sleep(0.05)
-        shutdown_sdk()
+        if self.engine.state != "DISCONNECTED":
+            return False
+        if self.workspace is None:
+            shutdown_sdk()
+        return True
 
     def _launch_background(self, args, serial):
-        log = app_home() / "logs" / f"launch_{dt.datetime.now():%Y%m%d_%H%M%S}.log"
+        stream = f"_{self.stream_key}" if self.stream_key else ""
+        log = app_home() / "logs" / f"launch_{dt.datetime.now():%Y%m%d_%H%M%S}{stream}.log"
         try:
             spawn_detached(entry_args(*args), log)
         except Exception as e:
-            Q.QMessageBox.critical(self, APP_NAME, f"Could not start the background recorder:\n{e!r}"); return
+            Q.QMessageBox.critical(self, APP_NAME, f"Could not start the background recorder:\n{e!r}")
+            return False
         self._expect_attach = (serial, time.time() + 45)
         self._log(f"background recorder starting for {serial}: {' '.join(args)}")
         self.dev_combo.clear(); self.dev_combo.addItem(f"{serial} - handed to the background recorder", None)
         self._set_state("DISCONNECTED", "starting the background recorder…")
+        return True
 
     def _cmd(self, name, *args):
         """Run commands go to the background recorder when attached, else to the window's own engine."""
@@ -2016,6 +2051,9 @@ class Window(Q.QMainWindow):
             self.engine.send(name, *args)
 
     def _stop_run(self):
+        if self.workspace is not None:
+            self.workspace.stop_pair()
+            return
         msg = "Stop this run now?"
         if (self.run_plan or {}).get("run_days", 1) > 1:
             msg += " This also cancels the remaining scheduled days."
@@ -2141,7 +2179,8 @@ class Window(Q.QMainWindow):
                 self._handle(e)
                 if src is not self.engine and self.link is not src:   # detached while handling
                     break
-        if self._scan_new and time.time() - self._last_live > 0.2 and not self._scrolling_setup():
+        if (self._scan_new and time.time() - self._last_live > 0.2 and not self._scrolling_setup()
+                and (self.workspace is None or self.isVisible())):
             self._draw_live()
 
     def _handle(self, e):
@@ -2251,7 +2290,8 @@ class Window(Q.QMainWindow):
                 self._log(f"run closed: {e['dir']} rows {e['rows']}"); self._closed_run = True
                 self._set_setup_visible(self.settings.value("setup_visible", True, type=bool), remember=False)
                 self.run_plan = None; self.run_times = None; self._update_schedule()
-                self._apply_previous_setup()        # the next run follows from the one that just closed
+                if self.workspace is None:
+                    self._apply_previous_setup()    # the next run follows from the one that just closed
                 if self.cb_weather.isChecked():
                     self._fetch_weather([e["dir"]])
             elif t == "lamp_result":
@@ -2278,6 +2318,8 @@ class Window(Q.QMainWindow):
             return True
         for sess in live_sessions():
             if serial and sess.get("serial") != serial:
+                continue
+            if self.workspace is not None and not self.workspace.session_matches(self.stream_key, sess):
                 continue
             try:
                 link = RecorderLink(sess)
@@ -2324,7 +2366,9 @@ class Window(Q.QMainWindow):
             self._handle(dict(snap["night_prompt"], type="night_prompt"))
         if snap.get("background_notification"):
             self._handle(dict(snap["background_notification"], type="background_notification"))
-        self._dirty_ts = True; self._draw_live(force=True) if self.latest is not None else None
+        if self.latest is not None and (self.workspace is None or self.isVisible()):
+            self._draw_live(force=True)
+        self._dirty_ts = True
 
     def _on_detached(self):
         if self.link is None:
@@ -2361,6 +2405,8 @@ class Window(Q.QMainWindow):
         if time.time() - self._pending_connect < 60:      # a connect is still on its way
             return
         if rescan:
+            if self.workspace is not None:
+                return
             if live_sessions() or watched_runs():   # 0.3.11: a run the watchdog is about to resume needs the spectrometer free
                 return
             devs, _ = list_devices(True)
@@ -2420,6 +2466,9 @@ class Window(Q.QMainWindow):
         self.engine.send("connect", dev_id, self.cb_edc.isChecked(), self.cb_nlc.isChecked())
 
     def _resume_dialog(self):
+        if self.workspace is not None:
+            self.workspace.choose_pair("Resume")
+            return
         runs = [r for r in open_runs() if not supervisor_alive(r["run_dir"])]
         if runs:
             names = [f"{Path(r['run_dir']).name}  ({r['state'].get('status')}, stop {r['state'].get('planned_stop_local', '')[:16]})" for r in runs]
@@ -2484,7 +2533,7 @@ class Window(Q.QMainWindow):
             self._log(self._wx_log.pop(0))
         self.clock.setText(dt.datetime.now(LOCAL_TZ).strftime("%H:%M:%S"))
         holds = self.link is None and self.engine.state != "DISCONNECTED"
-        if holds != self._holds_device:
+        if self.workspace is None and holds != self._holds_device:
             self._holds_device = holds; set_window_holds(holds)
         if self.link is None and (self._expect_attach is not None or (self.state == "DISCONNECTED" and time.time() - self._last_attach_try > 3)):
             self._last_attach_try = time.time()
@@ -2498,7 +2547,7 @@ class Window(Q.QMainWindow):
             self._last_auto_try = time.time(); self._auto_connect(rescan=True)    # a spectrometer plugged in later
         nxt = self._next_event()
         self.next_lbl.setText(nxt)
-        if self._scrolling_setup():
+        if self._scrolling_setup() or (self.workspace is not None and not self.isVisible()):
             return
         if self._dirty_ts and time.time() - self._last_ts_draw > 4:
             self._dirty_ts = False; self._last_ts_draw = time.time(); self._draw_timeseries(); self._draw_waterfall()
@@ -3199,13 +3248,17 @@ class Window(Q.QMainWindow):
             ev.ignore()
             return
         if self.link is not None or self._expect_attach is not None:
-            if not self.auto_confirm:
+            if not self.auto_confirm and self.workspace is None:
                 Q.QMessageBox.information(self, APP_NAME, "Closing this window does not stop the run.\n\nThe background recorder keeps "
                                           "recording; its LightKeeper icon in the notification area shows the state (double-click it to "
                                           "reopen this window). Stop or interrupt the run from that icon's menu or from this window.")
             if self.link is not None:
                 self.link.close(); self.link = None
-        self.engine.send("quit"); self.engine.join(15); shutdown_sdk(); ev.accept()
+        self.engine.send("quit")
+        self.engine.join(15)
+        if self.workspace is None:
+            shutdown_sdk()
+        ev.accept()
 
 
 def main(argv=None):

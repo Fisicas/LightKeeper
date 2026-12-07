@@ -12,6 +12,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--bundle-check":
+        from lightkeeper.windows_setup import check_bundle
+        raise SystemExit(check_bundle(Path(sys.argv[2])))
     if "--supervisor" in sys.argv:
         from lightkeeper.supervisor import main as sup_main
         raise SystemExit(sup_main([a for a in sys.argv[1:] if a != "--supervisor"]))

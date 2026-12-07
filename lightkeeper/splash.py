@@ -206,9 +206,46 @@ def start(argv=None, use_splash: bool = True, on_ready=None):
         splash.show(); splash.begin(0); Q.QApplication.processEvents()
     try:
         _load_libraries(splash)
-        from . import theme, ui
+        from . import dualui, theme, ui
         theme.apply(app)
-        w = ui.Window(auto_confirm="--auto-confirm" in argv, progress=splash.begin if splash else None)
+        paired, devices, diagnostic = dualui.startup_workspace(argv)
+        current = None
+
+        def make_window(is_paired, progress=None, **kwargs):
+            nonlocal current
+            auto = "--auto-confirm" in argv
+            if is_paired:
+                current = dualui.DualWindow(auto_confirm=auto, progress=progress, **kwargs)
+                current.single_workspace_action.triggered.connect(lambda: switch(False))
+            else:
+                current = ui.Window(auto_confirm=auto, progress=progress)
+                current.a_dual_workspace.triggered.connect(lambda: switch(True))
+            return current
+
+        def switch(is_paired):
+            from .procs import live_sessions, watched_runs
+            if live_sessions() or watched_runs():
+                current.statusBar().showMessage("Finish or interrupt the active runs before switching workspaces.", 12000)
+                return
+            if not is_paired and (current._launching or current._has_recorder()):
+                return
+            if is_paired and (current._expect_attach or current.link or current._spectrometer_live_open()
+                              or current.engine.state in ("DARK", "LAMP")):
+                current.statusBar().showMessage("Finish the current instrument activity before switching workspaces.", 12000)
+                return
+            old = current
+            if not old.close():
+                return
+            old.deleteLater()
+            dualui.settings().setValue("paired_workspace", is_paired)
+            make_window(is_paired)
+            current.show()
+            current.startup_finished()
+            if on_ready:
+                on_ready(current)
+
+        args = {"discovery": devices, "discovery_error": diagnostic} if paired else {}
+        w = make_window(paired, progress=splash.begin if splash else None, **args)
         if splash:
             splash.begin(4)
         w.show()

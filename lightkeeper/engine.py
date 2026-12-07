@@ -34,15 +34,15 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import h5py
 import numpy as np
 
 from . import VERSION
 from . import background, clock, hotpix, runview
-from .devices import levels, open_by_serial, open_device, wavelength_digest
-from .locations import resolve_path
+from .devices import PAIRED_BACKENDS, levels, open_by_serial, open_device, wavelength_digest
+from .locations import remember_path, resolve_path
 from .procs import read_json, recovery_deadline, restart_phase_ok, write_json_atomic
 from .schedule import SETUP_FIELDS, RunPlan, burst_times, burst_us, dark_ladder_us, dark_scan_count, ladder_us, sun_events
 from .schedule import DAY_SUFFIX, dark_session_seconds, first_day_label, following_day, night_background_window
@@ -140,7 +140,7 @@ class Engine(threading.Thread):
         self._quit = False
         self._last_scan_emit = 0
         self.ctx = None          # run context dict
-        self.conn = None         # (serial, edc, nlc) of the open device, used to reopen it after USB faults
+        self.conn = None         # Serial and connection options, used to reopen the device after USB faults.
 
     # ---------------------------------------------------------------- plumbing
     def send(self, *command):
@@ -247,7 +247,7 @@ class Engine(threading.Thread):
         replacement = None
         try:
             replacement = open_by_serial(*self.conn)
-            if sys.platform.startswith("linux") and not np.array_equal(replacement.wavelengths, self.dev.wavelengths):
+            if (len(self.conn) > 3 and not np.array_equal(replacement.wavelengths, self.dev.wavelengths)):
                 raise RuntimeError("The reopened spectrometer has a different wavelength axis")
             replacement.set_int(us)
             self.dev = replacement
@@ -323,6 +323,8 @@ class Engine(threading.Thread):
             self.dev.set_corrections(edc, nlc)
             self.dev.set_int(100_000)
         except Exception as e:
+            if self.dev is not None:
+                self.dev.close()
             self.dev = None
             self.emit("error", text=f"connect failed: {e!r}  (close OceanView; only one program can hold the spectrometer)")
             self.set_state("DISCONNECTED"); return
@@ -342,6 +344,8 @@ class Engine(threading.Thread):
             self.dev.set_corrections(edc, nlc)
             self.dev.set_int(100_000)
         except Exception as e:
+            if self.dev is not None:
+                self.dev.close()
             self.dev = None
             self.emit("connect_failed", text=f"{e!r}")
             self.set_state("DISCONNECTED"); return
@@ -350,7 +354,7 @@ class Engine(threading.Thread):
     def _device_connected(self, edc, nlc):
         info = self.dev.info()
         self.conn = (self.dev.serial, edc, nlc)
-        if sys.platform.startswith("linux") and not self.dev.simulated:
+        if not self.dev.simulated and (sys.platform.startswith("linux") or info["kind"] in PAIRED_BACKENDS):
             self.conn += (None, (info["kind"],))
         self.lv = dict(getattr(self.dev, "levels", None) or levels())
         self.emit("device", info=info, wavelengths=self.dev.wavelengths.copy())
@@ -556,6 +560,8 @@ class Engine(threading.Thread):
                      notes=plan.notes, geometry=plan.geometry, edc=str(info.get("electric_dark_correction")),
                      nlc=str(info.get("nonlinearity_correction")), format_version=FORMAT_VERSION,
                      **{k: getattr(plan, k) for k in SETUP_FIELDS})
+        if plan.dual_run_id:
+            attrs.update(dual_run_id=plan.dual_run_id, dual_stream=plan.dual_stream)
         if plan.series_id:
             attrs.update(series_id=plan.series_id, day_index=plan.day_index, day_number=DAY_SUFFIX.search(plan.label).group(2))
         self.ctx = dict(plan=plan, dir=run_dir, meta=meta, events=Events(run_dir / "events.csv"),
@@ -795,6 +801,8 @@ class Engine(threading.Thread):
         plan = c["plan"]
         st.update(series_id=plan.series_id, day_index=plan.day_index, run_days=plan.run_days,
                   previous_day=c["meta"].get("previous_day"), auto_background=plan.auto_background and plan.post_darks)
+        if plan.dual_run_id:
+            st.update(dual_run_id=plan.dual_run_id, dual_stream=plan.dual_stream)
         st.update({key: c[key] for key in JOURNAL_FIELDS if c.get(key) is not None})
         path = c["dir"] / "run_state.json"
         if status is None and self.state in ("RECORDING", "BURST"):   # the file thread, in order with the data it describes
@@ -904,6 +912,15 @@ class Engine(threading.Thread):
         if source != "manual" and (st.get("status") != "open" or (run_dir / "watchdog_off.json").exists()):
             self.emit("resume_refused", text=f"{run_dir.name} is not set to resume automatically"); return
         plan = RunPlan.from_dict(meta["plan"])
+        if plan.dual_run_id:
+            if st.get("dual_run_id") != plan.dual_run_id or st.get("dual_stream") != plan.dual_stream:
+                self.emit("resume_refused", text="The paired run ID or instrument role differs between the metadata and journal.")
+                return
+            # The drive may use a new volume ID or mount name on the laptop that resumes it.
+            plan.out_dir = str(run_dir.parent)
+            plan.out_dir_location = remember_path(run_dir.parent)
+            if plan.setup_photo:
+                plan.setup_photo = str(run_dir.parent / PureWindowsPath(plan.setup_photo).name)
         t_start = dt.datetime.fromisoformat(meta["planned_start_local"]); t_stop = dt.datetime.fromisoformat(meta["planned_stop_local"])
         info = self.dev.info()
         if str(info.get("serial")) != str(meta.get("device", {}).get("serial")):
@@ -935,6 +952,8 @@ class Engine(threading.Thread):
                      notes=plan.notes, geometry=plan.geometry, edc=str(info.get("electric_dark_correction")),
                      nlc=str(info.get("nonlinearity_correction")), format_version=FORMAT_VERSION,
                      **{k: getattr(plan, k) for k in SETUP_FIELDS})
+        if plan.dual_run_id:
+            attrs.update(dual_run_id=plan.dual_run_id, dual_stream=plan.dual_stream)
         if plan.series_id:
             attrs.update(series_id=plan.series_id, day_index=plan.day_index, day_number=DAY_SUFFIX.search(plan.label).group(2))
         files = sorted(str(f) for f in run_dir.glob("spectra_*.h5"))
@@ -955,6 +974,9 @@ class Engine(threading.Thread):
                         last_slot_ns=int(last) if last else None, uncovered=bool(st.get("uncovered")), status="open")
         self.ctx["events"].defer = w.defer
         self.ctx.update({key: st[key] for key in JOURNAL_FIELDS if key in st})
+        if plan.dual_run_id and self.ctx.get("next_day_plan"):
+            self.ctx["next_day_plan"] = dict(self.ctx["next_day_plan"], out_dir=plan.out_dir,
+                                             out_dir_location=plan.out_dir_location, setup_photo=plan.setup_photo)
         self.ctx["next_plan"] = None if st.get("series_cancelled") else following_day(plan, t_start, t_stop)
         meta.setdefault("resumes", []).append(dict(segment=seg, resumed_local=iso_local(wall_ns()), previous_phase=st.get("phase"),
                                                    previous_status=st.get("status"), last_slot_local=st.get("last_slot_local"),

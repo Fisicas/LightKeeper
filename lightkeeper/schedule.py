@@ -13,7 +13,7 @@ import numpy as np
 
 from .storage import LOCAL_TZ
 
-SETUP_FIELDS = ("fiber_core_um", "diffuser_id", "diffuser_thickness_mm", "fiber_diffuser_mm", "view_az_deg", "view_el_deg",
+SETUP_FIELDS = ("fiber_core_um", "fiber_id", "diffuser_id", "diffuser_thickness_mm", "fiber_diffuser_mm", "view_az_deg", "view_el_deg",
                 "window_state", "site_alt_m", "setup_photo")
 DEFAULT_LADDER_MS = [8, 10, 15, 20, 30, 50, 80, 100, 150, 200, 300, 500, 800, 1000, 1500, 2000, 3000]
 MAX_DARK_SCANS = 12000           # 0.3.13: was 30, which held a 10 ms dark to 0.3 s whatever the dark time was set to
@@ -138,6 +138,9 @@ class RunPlan:
     series_pre_darks: bool | None = None
     early_sky_background: bool = False
     auto_background: bool = False    # older plans retain their manual-only behavior
+    fiber_id: str = ""
+    dual_run_id: str = ""
+    dual_stream: str = ""
 
     def to_dict(self):
         return dc.asdict(self)
@@ -149,7 +152,7 @@ class RunPlan:
 
     def start_dt(self) -> dt.datetime:
         now = dt.datetime.now(LOCAL_TZ)
-        if self.start_now:
+        if self.start_now and not (self.dual_run_id and self.resolved_start_local):
             return now
         if self.resolved_start_local:
             return _aware(self.resolved_start_local)

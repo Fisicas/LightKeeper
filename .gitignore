@@ -6,3 +6,4 @@ field_runs/
 calibrations/
 _smoke*/
 tests/_*log*.txt
+/dist/

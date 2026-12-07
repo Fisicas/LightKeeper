@@ -1,0 +1,13 @@
+# Use a dedicated 64-bit Windows CPython 3.12 environment.
+PyInstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+PySide6-Essentials==6.11.2
+numpy==2.5.3
+scipy==1.18.1
+matplotlib==3.11.2
+h5py==3.16.0
+tzdata==2026.5
+seabreeze==2.11.0
+pyusb==1.3.1
+libusb-package==1.0.30.1
+importlib-resources==7.1.0

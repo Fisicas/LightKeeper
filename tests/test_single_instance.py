@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 def child():
     import types
     import runpy
-    from PySide6 import QtCore, QtWidgets as Q
+    from PySide6 import QtCore, QtGui, QtWidgets as Q
     from lightkeeper import instance, splash
 
     home = Path(os.environ["LIGHTKEEPER_HOME"])
@@ -33,6 +33,7 @@ def child():
         def __init__(self, auto_confirm=False, progress=None):
             super().__init__()
             self.setWindowTitle("LightKeeper isolated launch regression")
+            self.a_dual_workspace = QtGui.QAction(self)
             if progress:
                 for step in (1, 2, 3):
                     progress(step)
