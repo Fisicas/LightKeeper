@@ -1,6 +1,37 @@
 # Paired screenshot provenance
 
-The three screenshots were captured in LightKeeper 0.6.0 from read-only excerpts of two LightKeeper field runs on
+## December 7 paired field run
+
+`screenshot-paired-field-run.png` shows the **Combined spectrum** tab opened on a read-only excerpt of
+`2026-12-07_forest_Maya_sky_USB650_pair_v01`. The pair manifest identifies the Maya2000 Pro forest view and USB650 sky
+view. The recording used SeaBreeze for both devices.
+
+| Trace | Stream folder | `blocks/mean` row | Slot midpoint (EST, UTC−05:00) | Integration per scan | Scans | Saturated scans |
+| --- | --- | ---: | --- | ---: | ---: | ---: |
+| Maya2000 Pro | `maya/2026-12-07_forest_Maya_sky_USB650_v01` | 878 | 2026-12-07 12:14:38.257384450 | 50 ms | 20 | 0 |
+| USB650 | `usb650/2026-12-07_forest_Maya_sky_USB650_v01` | 878 | 2026-12-07 12:14:38.257358250 | 50 ms | 19 | 0 |
+
+Each row comes from `spectra_20261207_1200.h5` within its stream folder. The source timestamps in `blocks/t_wall_ns`
+differ by 26.20 µs. Each trace uses its own exact 50 ms covered pre-dark from session 1. The correction subtracts the
+mean of 600 rows, zero-based indices 6250–6849 inclusive in `dark_scans/spectrum` of the corresponding
+`spectra_20261207_0200.h5`. The display divides each corrected trace by its own largest positive displayed count
+(Maya 46,952.062 counts at 746.906 nm, USB650 2,118.841 counts at 494.923 nm).
+
+Both curves use the native, ascending `wavelength_nm_device` axes. With terminal channels and flagged hot and cold
+pixels hidden, the plot contains 2,010 Maya points (204.750–1,118.595 nm) and 1,908 USB650 points
+(340.235–1,025.034 nm). Straight plot segments join the neighboring measured points across up to three flagged pixels
+without adding samples (38 gaps in the Maya trace and 128 in the USB650 trace). The display preserves negative corrected
+values. There is no smoothing, wavelength resampling, or additional baseline correction. The traces reflect each view
+and the corresponding instrument response.
+
+| SHA-256 inputs | Maya2000 Pro | USB650 |
+| --- | --- | --- |
+| Daylight slots | `91ffdc79f10b91dfd04357f78e5616df6d5ffd65ea388803a1f6750905129102` | `b5a72026ecc7d15a479d2b51598d1553a6a0996550e67dabca21e167055df362` |
+| Covered dark scans | `5148c32b6d419cc3575e19b8eb1c90d85fca33ace63c90b070d7dabc6d18faef` | `28b33b2fd0f0b9fa588276258e28da1333318e55279624e461edadac6751cbd1` |
+
+## December 4 field recordings
+
+The previous overlay and both waterfall screenshots were captured in LightKeeper 0.6.0 from read-only excerpts of two LightKeeper field runs on
 December 4, 2026. Each excerpt uses zero-based rows 420–779 inclusive from `blocks` in its run's
 `spectra_20261204_1300_day_03.h5`. The Maya measured the forest with a 600 µm fiber. The USB650 measured the sky
 with an 800 µm probe. Both views were directed south, with elevation angles of 0° and 87°, respectively.

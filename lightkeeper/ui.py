@@ -94,6 +94,54 @@ def plot_toolbar(canvas, parent):
     return tb
 
 
+def fit_spectrum_y(ax, xlim=None, *, exclude=()):
+    """Fit the y-axis to the spectra, optionally within an x range."""
+    ys = []
+    for line in ax.get_lines():
+        if line in exclude or line.get_gid() in ("sat", "cursor") or not line.get_visible():
+            continue
+        x = np.asarray(line.get_xdata(), float)
+        y = np.asarray(line.get_ydata(), float)
+        if y.size == 0 or x.size != y.size:
+            continue
+        valid = np.isfinite(y)
+        if xlim is not None:
+            lo, hi = sorted(xlim)
+            valid &= (x >= lo) & (x <= hi)
+        ys.append(y[valid])
+    y = np.concatenate(ys) if ys else np.array([])
+    if ax.get_yscale() == "log":
+        y = y[y > 0]
+        if y.size:
+            ax.set_ylim(y.min() / 1.3, y.max() * 1.3)
+    elif y.size:
+        lo, hi = float(y.min()), float(y.max())
+        span = (hi - lo) or max(abs(hi), 1.0)
+        ax.set_ylim(lo - 0.04 * span, hi + 0.06 * span)
+
+
+def zoom_spectrum_axes(ax, ev):
+    """Wheel zoom about the pointer, with Shift for x and Ctrl for both axes."""
+    factor = 1 / 1.25 if ev.button == "up" else 1.25
+    modifiers = set(getattr(ev, "modifiers", None) or ()) | ({ev.key} if ev.key else set())
+    ctrl = bool(modifiers & {"ctrl", "control"})
+    shift = "shift" in modifiers
+
+    def zoom(limits, center, logarithmic=False):
+        if logarithmic:
+            lo, hi, center = np.log10(np.maximum([*limits, center], 1e-12))
+            return 10 ** (center + (np.array([lo, hi]) - center) * factor)
+        lo, hi = limits
+        return center + (lo - center) * factor, center + (hi - center) * factor
+
+    zoom_y = ctrl or not shift
+    if zoom_y:
+        ax.set_ylim(zoom(ax.get_ylim(), ev.ydata, ax.get_yscale() == "log"))
+    if ctrl or shift:
+        ax.set_xlim(zoom(ax.get_xlim(), ev.xdata))
+    return zoom_y
+
+
 class WavelengthCursor:
     """A line placed on a plot to read wavelengths: click or drag to place it; arrow keys move it one pixel (Shift: ten).
     It snaps to pixels, and survives the plots being redrawn (sync() puts it back after ax.cla())."""
@@ -2836,27 +2884,7 @@ class Window(Q.QMainWindow):
 
     # ---- y-axis scaling of the Spectrum tab (0.2.0)
     def _fit_y(self, ax, xlim=None):
-        """Fit the y-axis to the plotted spectra (the saturation line is ignored), optionally within an x range."""
-        ys = []
-        for ln in ax.get_lines():
-            if ln is self.l_sat or ln.get_gid() in ("sat", "cursor") or not ln.get_visible():
-                continue
-            xd = np.asarray(ln.get_xdata(), float); yd = np.asarray(ln.get_ydata(), float)
-            if yd.size == 0 or xd.size != yd.size:
-                continue
-            m = np.isfinite(yd)
-            if xlim is not None:
-                lo, hi = sorted(xlim); m &= (xd >= lo) & (xd <= hi)
-            ys.append(yd[m])
-        y = np.concatenate(ys) if ys else np.array([])
-        if ax.get_yscale() == "log":
-            y = y[y > 0]
-            if y.size:
-                ax.set_ylim(y.min() / 1.3, y.max() * 1.3)
-            return
-        if y.size:
-            lo, hi = float(y.min()), float(y.max()); span = (hi - lo) or max(abs(hi), 1.0)
-            ax.set_ylim(lo - 0.04 * span, hi + 0.06 * span)
+        fit_spectrum_y(ax, xlim, exclude=(self.l_sat,))
 
     def _manual_view(self):
         if self.cb_auto.isChecked():
@@ -2867,22 +2895,8 @@ class Window(Q.QMainWindow):
         if ev.xdata is None or ev.ydata is None or not (ax in self.c_spec.ax or ax in self.c_cal.ax):
             return
         canvas = self.c_spec if ax in self.c_spec.ax else self.c_cal
-        f = 1 / 1.25 if ev.button == "up" else 1.25
-        mods = set(getattr(ev, "modifiers", None) or ()) | ({ev.key} if ev.key else set())
-        do_x = bool(mods & {"shift", "ctrl", "control"}); do_y = not (mods & {"shift"}) or bool(mods & {"ctrl", "control"})
-
-        def zoom(get, put, c, log):
-            lo, hi = get()
-            if log:
-                lo, hi, c = np.log10(max(lo, 1e-12)), np.log10(max(hi, 1e-12)), np.log10(max(c, 1e-12))
-            lo, hi = c - (c - lo) * f, c + (hi - c) * f
-            put((10 ** lo, 10 ** hi) if log else (lo, hi))
-        if do_y:
-            zoom(ax.get_ylim, ax.set_ylim, ev.ydata, ax.get_yscale() == "log")
-            if ax is self.c_spec.ax[1]:
-                self._a1_ylim = ax.get_ylim()
-        if do_x:
-            zoom(ax.get_xlim, ax.set_xlim, ev.xdata, False)
+        if zoom_spectrum_axes(ax, ev) and ax is self.c_spec.ax[1]:
+            self._a1_ylim = ax.get_ylim()
         if canvas is self.c_spec:
             self._manual_view(); self._full_hold = False
         canvas.draw_idle()

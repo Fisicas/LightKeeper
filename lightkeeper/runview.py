@@ -274,14 +274,19 @@ def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
     if not files:
         raise FileNotFoundError(f"no spectra_*.h5 files in {run_dir}")
     darks, dark_src, inherited = _preferred_darks(files)
+    metadata = read_json(run_dir / "run_metadata.json") or {}
+    device = metadata.get("device") or {}
+    native_max = metadata.get("native_max_counts") or device.get("native_max_counts")
+    model = device.get("model") or ""
     sizes = []
-    wl = None; hot = []; model = ""
+    wl = None; hot = []
     for f in files:
         with h5py.File(f, "r") as h:
             sizes.append(h["blocks/mean"].shape[0] if "blocks" in h else 0)
             if wl is None and "wavelength_nm_device" in h:
                 wl = h["wavelength_nm_device"][:]
-                model = h.attrs.get("model", "")
+                model = h.attrs.get("model") or model
+                native_max = native_max or h.attrs.get("native_max_counts")
             if not hot and "hot_pixels" in h.attrs:
                 try:
                     import json
@@ -301,7 +306,8 @@ def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
     weights = broad_band_weights(wl, valid)
     stride = max(1, math.ceil(total / MAX_SPECTRA))
     exact_only = inherited is not None
-    slots, spectra, done, k = [], [], 0, 0
+    slots, spectra, spectrum_metadata = [], [], []
+    done, k = 0, 0
     for f, n in zip(files, sizes):
         if not n:
             continue
@@ -325,11 +331,13 @@ def load_run(run_dir, valid=None, progress=None, *, files=None) -> dict:
                                       o2a=float(met["o2a"][j]), bg=float(bg[j]), frshare=float(frshare[j])))
                     if k % stride == 0:
                         spectra.append((tl, rate[j].astype(np.float32), mean[j].astype(np.float32)))
+                        spectrum_metadata.append((int(t[i]), int(it[i])))
                     k += 1
                 done += mean.shape[0]
                 if progress:
                     progress(done / total)
-    return dict(name=run_dir.name, dir=str(run_dir), slots=slots, spectra=spectra, stride=stride, wl=wl, valid=valid, model=model,
+    return dict(name=run_dir.name, dir=str(run_dir), slots=slots, spectra=spectra, spectrum_metadata=spectrum_metadata,
+                stride=stride, wl=wl, valid=valid, model=model, native_max_counts=native_max,
                 darks=darks, dark_source=dark_src, files=[f.name for f in files], n_slots=total)
 
 

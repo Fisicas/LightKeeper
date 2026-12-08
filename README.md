@@ -48,15 +48,16 @@ at a forest edge, with the vegetation red edge near 700 nm and both branches of 
   stored with each run.
 
 <p align="center">
-  <img src="docs/images/screenshot-paired-overlay.png" alt="Normalized overlay of recorded December 4 daylight spectra. The green Maya2000 Pro forest trace peaks in the near infrared and the yellow USB650 sky trace peaks in the visible." width="100%">
+  <img src="docs/images/screenshot-paired-field-run.png" alt="LightKeeper's Combined spectrum tab showing peak-normalized, dark-subtracted spectra from the December 7 paired run. Green is the Maya2000 Pro forest view and yellow is the USB650 sky view." width="100%">
 </p>
 <p align="center">
   <img src="docs/images/screenshot-paired-maya.png" alt="Maya2000 Pro raw-count waterfall of six minutes of forest daylight" width="49%">
   <img src="docs/images/screenshot-paired-usb650.png" alt="USB650 raw-count waterfall of six minutes of sky daylight" width="49%">
 </p>
 
-The screenshots show recorded forest and sky daylight from December 4, 2026. The overlay uses two unsaturated slots
-whose midpoints are 0.334 s apart. The waterfalls show the native stored counts over the same six-minute interval.
+The combined spectrum shows unsaturated forest and sky slots from the December 7, 2026 paired run. The slot midpoints
+are 26.20 µs apart. Each trace has its own 50 ms covered dark subtracted and is scaled to its own positive peak.
+The waterfalls show six minutes of recorded counts from December 4.
 [Screenshot provenance](docs/images/paired-screenshot-provenance.md)
 
 ## Supported spectrometers
@@ -81,13 +82,19 @@ The single-spectrometer workspace supports OceanDirect and SeaBreeze for compati
    Set the fiber ID and geometry, integration, corrections, and dark settings on each instrument tab.
 3. Click **Start both…**. Follow each tab's cover and uncover prompts. The instruments collect concurrently on their
    own time grids derived from the shared slot cadence. The app records host timestamps and does not hardware-trigger the devices.
-4. Select **Normalized overlay** to show both spectra. Maya is green and USB650 is yellow by default. Use either color button
-   to customize the curves. The app divides each curve by its largest positive displayed count on its native
-   wavelength grid. The plot respects each tab's hidden-channel settings and shows both acquisition times.
+4. Select **Combined spectrum** to compare both spectra. **Peak normalize** divides each trace by its own largest positive
+   displayed value. Turn it off to compare counts or choose **Display → Counts per second**. **Subtract matched darks**
+   uses each instrument's own dark at the selected spectrum's integration time. The status reports whether a match was
+   available for each trace. Each trace uses its own wavelength grid.
 5. Click **Stop both** and complete any post-run darks. Wait for both recorders to finish and eject the drive in Windows.
    To review the same run from another computer, choose **Paired runs → Open recorded pair…** and select `dual_run.json`.
    The manifest uses relative folders for `maya` and `usb650`. Their raw HDF5 spectra and per-day files remain separate.
    The archived overlay selects nearby displayed slots by timestamp and reports the time difference when both are available.
+
+Use **Fit y**, **Fit X/Y**, **Full scale**, or **Cursor** on the shared plot. The mouse wheel zooms y, Shift+wheel zooms x,
+and Ctrl+wheel zooms both. **Display** also contains the logarithmic scale, detector channel controls, trace colors, and
+calibrated wavelength axes when available in the live view. Maya is green and USB650 is yellow by default. The standard
+view omits detector padding and joins the neighboring measured points across up to three flagged hot or cold pixels.
 
 The paired workspace uses SeaBreeze for both instruments. The Maya wavelength grid and detector count scale can differ
 from an OceanDirect run. Resume uses the stored backend and detector axis to protect each existing run.
