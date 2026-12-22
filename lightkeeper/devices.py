@@ -360,6 +360,11 @@ def paired_device_role(label: str) -> str | None:
     return next((role for _, name, role in PAIRED_BACKENDS.values() if _model_key(model) == _model_key(name)), None)
 
 
+# Discovery runs only on idle products. Pin subsequent preview opens to their USB
+# address so connecting a second unit never drains a sibling's active stream.
+_preview_addresses = {}
+
+
 def _paired_device_choices(roles):
     sb = seabreeze_backend()
     if sb is None:
@@ -383,6 +388,9 @@ def _paired_device_choices(roles):
                     serial = str(device.serial_number).strip()
                     if not serial or serial == "?":
                         raise RuntimeError("the device did not return its serial")
+                    address = (getattr(raw, "bus", None), getattr(raw, "address", None))
+                    if address[1] is not None:
+                        _preview_addresses[backend, serial] = address
                     choices.append((f"{backend}:{serial}", device_label(model, serial, "seabreeze")))
                     found = True
                 except Exception as error:
@@ -674,7 +682,10 @@ class SeaBreezeDevice:
     def _open_paired(self, sb, serial):
         product, model, _ = PAIRED_BACKENDS[self.backend]
         last_error = None
+        address = _preview_addresses.get((self.backend, serial))
         for raw in _usb_devices(sb, product):
+            if address and address != (getattr(raw, "bus", None), getattr(raw, "address", None)):
+                continue
             device = spec = None
             try:
                 _drain_usb_device(raw)

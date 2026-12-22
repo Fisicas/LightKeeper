@@ -42,6 +42,53 @@ class TestNightReferences(unittest.TestCase):
         self.run_dir = eng.ctx["dir"]
         self.addCleanup(lambda: eng._c_interrupt("test complete") if eng.ctx else None)
 
+    def test_reuse_from_paired_folder_requires_matching_detector_and_exposure(self):
+        e = self.e
+        e._dark_set("pre")
+        e._c_interrupt()
+        pair = self.folder / "paired"
+        stream = pair / "usb650"
+        stream.mkdir(parents=True)
+        (pair / "dual_run.json").write_text("{}")
+        self.run_dir.rename(stream / self.run_dir.name)
+        device, wl = e.dev.info(), e.dev.wavelengths
+        found = runview.find_background(self.folder, device, wl, [20000, 20001])
+        self.assertEqual(set(found["mean_counts"]), {20000})
+        self.assertTrue(found["source_run"].startswith("paired/usb650/"))
+        self.assertIsNone(runview.find_background(self.folder, dict(device, serial="OTHER"), wl, [20000]))
+        self.assertIsNone(runview.find_background(self.folder, device, wl[::-1], [20000]))
+        self.assertIsNone(runview.find_background(self.folder, device, wl, [20001]))
+
+    def test_start_now_reuses_latest_and_writes_both_count_arrays(self):
+        e = self.e
+        plan = e.ctx["plan"]
+        e._dark_set("pre")
+        e._archive_night_spectra()
+        e._c_interrupt()
+        plan.reuse_background = True
+        plan.save_all_frames = True
+        plan.slot_s = 0.05
+        with patch("lightkeeper.engine.time_sync_status", return_value="test"):
+            e._c_start(plan.to_dict())
+        np.testing.assert_allclose(e.darks[20000], 271)
+        self.assertEqual(e.state, "STANDBY")
+        self.level = 0.3
+        e._begin_recording()
+        e._record_slot()
+        e.ctx["writer"].flush()
+        files = list(e.ctx["dir"].glob("spectra_*.h5"))
+        darks, source = runview.run_darks(files)
+        self.assertIn("night", source)
+        np.testing.assert_allclose(darks[20000], 271)
+        with h5py.File(files[0]) as h:
+            for table, key in (("blocks", "mean"), ("burst", "spectrum")):
+                np.testing.assert_allclose(h[table][key][0], 275)
+                np.testing.assert_allclose(h[table][key + "_corrected"][0], 4)
+                self.assertEqual(h[table]["background_matched"][0], 1)
+        unmatched = e._with_background(dict(int_us=20001, mean=np.array([275.0])), "mean")
+        self.assertFalse(unmatched["background_matched"])
+        self.assertTrue(np.isnan(unmatched["mean_corrected"]).all())
+
     def test_raw_open_port_archive_and_later_covered_reference(self):
         e = self.e
         e.set_state("POST_RUN")

@@ -95,11 +95,11 @@ check("no import while a run is open", w._import_setup(run) is False and seen)
 Q.QMessageBox.information = qmb; w.state = "DISCONNECTED"
 
 # 3. time series: tick boxes choose the panels
-check("all five series shown by default", len(w.c_ts.ax) == 5)
-for k in ("rfr", "nirred", "o2a"):
+check("default time series", set(w.ts_ax) == {"par", "rfr", "bg", "int"})
+for k in ("rfr", "bg"):
     w.ts_cbs[k].setChecked(False)
 app.processEvents()
-check("unticking three leaves two panels", len(w.c_ts.ax) == 2 and set(w.ts_ax) == {"par", "int"}, list(w.ts_ax))
+check("unticking two leaves two panels", len(w.c_ts.ax) == 2 and set(w.ts_ax) == {"par", "int"}, list(w.ts_ax))
 w.ts_cbs["par"].setChecked(False); w.ts_cbs["int"].setChecked(False); app.processEvents()
 check("the last one cannot be unticked", len(w.c_ts.ax) == 1 and w.ts_cbs["int"].isChecked(), list(w.ts_ax))
 check("the choice is remembered", list(w.settings.value("ts_shown")) == ["int"], w.settings.value("ts_shown"))
@@ -113,7 +113,7 @@ try:
     w._draw_timeseries(); w.ts_cbs["o2a"].setChecked(False); app.processEvents(); w._draw_timeseries(); drew = True
 except Exception as e:
     drew = repr(e)
-check("drawing with a subset of panels works", drew is True and len(w.c_ts.ax) == 4, drew)
+check("drawing with a subset of panels works", drew is True and set(w.ts_ax) == {s[0] for s in ui.Window.TS_SERIES} - {"o2a"}, drew)
 
 # 4. several spectrometers (0.4.1): no question; the one used last opens, and picking another in the list switches to it
 w.dev_combo.clear()

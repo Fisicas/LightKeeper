@@ -104,6 +104,20 @@ class PairedDeviceTests(unittest.TestCase):
                                 devices.MAYA_PID, devices.USB650_PID)
             ])
 
+    def test_second_preview_skips_active_sibling_of_same_model(self):
+        backend = "seabreeze-maya2000pro"
+        active, other = Mock(bus=2, address=7), Mock(bus=2, address=9)
+        spec = Mock(serial_number="M2")
+        sb = dict(usb_handle=lambda raw: raw, device_class=lambda handle: handle,
+                  maya_spectrometer=Mock(return_value=spec))
+        with (patch.dict(devices._preview_addresses, {(backend, "M2"): (2, 9)}),
+              patch.object(devices, "_usb_devices", return_value=[active, other]),
+              patch.object(devices, "_drain_usb_device") as drain):
+            result = devices.SeaBreezeDevice._open_paired(Mock(backend=backend), sb, "M2")
+            self.assertIs(result, spec)
+            drain.assert_called_once_with(other)
+            sb["maya_spectrometer"].assert_called_once_with(other)
+
     def test_paired_engine_reopen_pins_backend_and_rejects_changed_axis(self):
         engine = Engine()
         engine.dev = Mock(serial="MAYA001", simulated=False, wavelengths=np.array([450.0, 451.0]),

@@ -533,6 +533,8 @@ class Engine(threading.Thread):
                     h5py=h5py.__version__, plan=plan.to_dict(), device=info, ladder_us=lad, dark_ladder_us=dl,
                     burst_int_us=min(burst_us(plan, self.dev.min_us, self.dev.max_us), max(lad)),     # 0.3.13: the time bursts use
                     burst_requested_int_us=burst_us(plan, self.dev.min_us, self.dev.max_us),
+                    background_correction=dict(units="counts", method="raw minus exact-exposure mean background at acquisition",
+                                               unmatched="NaN and background_matched=0", inherited_file=runview.INHERITED_DARK_FILE),
                     raw_frames=dict(save_all_frames=plan.save_all_frames,
                                     inline_when="the burst time equals the slot time: slots go on, and each of those slots "
                                                 "summarizes frames that are also stored in 'burst'; do not count them twice"),
@@ -577,6 +579,8 @@ class Engine(threading.Thread):
             night_background_window(t_stop)[1].isoformat() if plan.auto_background and plan.post_darks else None)
         if previous_day and not plan.pre_darks:
             self._prepare_inherited_dark(previous_day, info)
+        elif plan.reuse_background and not plan.pre_darks:
+            self._prepare_inherited_dark(None, info)
         self._save_state(status="open")
         self.emit("run", dir=str(run_dir), plan=plan.to_dict(), ladder_us=lad, t_start=t_start.isoformat(), t_stop=t_stop.isoformat(),
                   previous_day=previous_day, recovery_until_local=self.ctx["recovery_until_local"])
@@ -857,6 +861,9 @@ class Engine(threading.Thread):
     def _prepare_inherited_dark(self, previous_day, info):
         c = self.ctx
         try:
+            if not previous_day:
+                runview.latest_background(c["dir"], c["plan"], info, self.dev.wavelengths, c["dark_ladder"])
+                return
             runview.inherit_post_dark(c["dir"], previous_day, c["plan"], info, self.dev.wavelengths, c["dark_ladder"])
         except (KeyError, OSError, TypeError, ValueError) as exc:
             self.log("inherited_dark_unavailable", str(exc))
@@ -865,8 +872,8 @@ class Engine(threading.Thread):
         c = self.ctx
         path = c["dir"] / runview.INHERITED_DARK_FILE
         if not path.is_file():
-            if c['meta'].get('previous_day'):
-                self.log('inherited_dark_unavailable', 'No compatible background in this series. Unmatched spectra remain raw.')
+            if c['meta'].get('previous_day') or c['plan'].reuse_background:
+                self.log('inherited_dark_unavailable', 'No compatible background found. Unmatched spectra remain raw.')
             return
         reference = runview.inherited_dark(c["dir"], self.dev.wavelengths, info, c["plan"].series_id,
                                            c["meta"].get("previous_day"))
@@ -876,6 +883,9 @@ class Engine(threading.Thread):
         self.darks = {u: v for u, v in reference["means"].items() if u in c["dark_ladder"]}
         if not self.darks:
             return
+        missing = sorted(set(c["dark_ladder"]) - self.darks.keys())
+        if missing:
+            self.log("inherited_dark_unavailable", f"No matching background at {missing} µs. These exposures remain raw.")
         source = reference["source"]
         self.emit("darks", darks={u: v.astype(np.float32) for u, v in self.darks.items()}, inherited=True, source=source)
         if h := reference["hot"]:
@@ -1211,6 +1221,15 @@ class Engine(threading.Thread):
                                     + ("every frame saved" if c["plan"].save_all_frames else f"{len(c['bursts'])} bursts scheduled"))
         self.set_state("RECORDING")
 
+    def _with_background(self, row, field):
+        # Counts at acquisition time. Never substitute a nearby exposure.
+        dark = self.darks.get(int(row["int_us"]))
+        raw = row[field]
+        row[field + "_corrected"] = (np.full_like(raw, np.nan) if dark is None
+                                     else (raw - dark).astype(np.float32))
+        row["background_matched"] = np.uint8(dark is not None)
+        return row
+
     def _record_slot(self):
         c = self.ctx; w = c["writer"]; p = c["plan"]
         if c["stop_req"] or now_local() >= c["t_stop"]:
@@ -1257,7 +1276,7 @@ class Engine(threading.Thread):
                 tw1 = t_ret
             acc = acc + y; acc2 = acc2 + y * y; n += 1
             if save:
-                w.add("burst", dict(t_wall_ns=np.int64(t_ret), int_us=np.int32(us), burst_id=np.int32(bid), spectrum=y.astype(np.float32)))
+                w.add("burst", self._with_background(dict(t_wall_ns=np.int64(t_ret), int_us=np.int32(us), burst_id=np.int32(bid), spectrum=y.astype(np.float32)), "spectrum"))
                 if raw:
                     raw["n"] += 1; raw["t1"] = t_ret
                     raw.setdefault("t0", t_ret)
@@ -1281,7 +1300,7 @@ class Engine(threading.Thread):
         if c.get("temp"):
             temp = self.dev.temperature_c()
             row["temperature_c"] = np.float32(np.nan if temp is None else temp)
-        w.add("blocks", row)
+        w.add("blocks", self._with_background(row, "mean"))
         c["n_slots"] += 1; c["n_sat"] += int(nsat > 0); c["last_slot_ns"] = int(row["t_wall_ns"])
         self.emit("slot", t_ns=int(row["t_wall_ns"]), int_us=us, n=n, bmax=bmax, p995=p995, nsat=nsat, temp_c=temp,
                   mean=mean.astype(np.float32), n_slots=c["n_slots"], n_sat_slots=c["n_sat"], size_mb=w.size_mb(),
@@ -1364,7 +1383,7 @@ class Engine(threading.Thread):
         try:
             while mono_ns() < t_end and not c["stop_req"] and wall_ns() < t_stop_ns and "pending_dark_pause" not in c:
                 y = self._scan(); n += 1
-                w.add("burst", dict(t_wall_ns=np.int64(wall_ns()), int_us=np.int32(us), burst_id=np.int32(bid), spectrum=y.astype(np.float32)))
+                w.add("burst", self._with_background(dict(t_wall_ns=np.int64(wall_ns()), int_us=np.int32(us), burst_id=np.int32(bid), spectrum=y.astype(np.float32)), "spectrum"))
                 self.emit_scan(y)
                 if n % RAW_SUBMIT_FRAMES == 0:
                     w.submit()

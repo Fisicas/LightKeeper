@@ -47,6 +47,26 @@ app, window, _ = splash.start([sys.argv[0], "--dual", "--auto-confirm"], use_spl
 assert isinstance(window, DualWindow)
 maya, usb = window.windows.values()
 try:
+    from lightkeeper.devices import device_label
+    choices = [(f"maya:{s}", device_label("Maya2000 Pro", s, "seabreeze")) for s in ("M1", "M2", "M3")]
+    window.refresh_devices(choices)
+    assert len(window.extra_previews) == 2
+    assert maya.dev_combo.count() == 1
+    extras = list(window.extra_previews.values())
+    for index, page in enumerate([maya, *extras]):
+        page.info = dict(model="Maya2000 Pro", serial=f"M{index+1}")
+        page.wl_dev = page.axis = np.linspace(400, 700, 32)
+        page.latest = np.arange(32)
+        page.latest_int = 20000
+        page.latest_t = time.time_ns()
+        page._set_state("PREVIEW")
+        page._start_repeat_save(qa / "extra", 5, 30)
+    assert all(page.repeat_bar.isVisible() and page.repeat_bar.value() == 1 for page in [maya, *extras])
+    for page in [maya, *extras]:
+        page._stop_repeat_save("Stopped")
+        page._set_state("DISCONNECTED")
+    window.refresh_devices()
+    assert not window.extra_previews
     for page, name in ((maya, "fiber-south"), (usb, "fiber-sky")):
         page.fiber_edit.setText(name)
         page.cb_pre.setChecked(False)
@@ -64,6 +84,17 @@ try:
     assert len(window.lines["maya"].get_xdata()) != len(window.lines["usb650"].get_xdata())
     assert all(np.nanmax(line.get_ydata()) == 1 for line in window.lines.values())
     assert maya.latest_int != usb.latest_int
+    assert maya._plan().reuse_background and usb._plan().reuse_background
+    usb.cb_reuse.setChecked(False)
+    assert maya._plan().pre_darks and usb._plan().pre_darks
+    maya.cb_reuse.setChecked(True)
+    for page in (maya, usb):
+        page._start_repeat_save(qa / "counts_test", 4, 30)
+        assert page.repeat_bar.isVisible() and page.repeat_bar.value() == 1
+        assert "25%" in page.repeat_bar.format() and "finish" in page.repeat_detail.text()
+    maya._stop_repeat_save("Stopped")
+    assert not maya.repeat_bar.isVisible() and usb.repeat_bar.isVisible()
+    usb._stop_repeat_save("Stopped")
     window._set_color("usb650", "#eab123")
     assert window.lines["usb650"].get_color() == "#eab123"
     window._reset_colors()

@@ -109,6 +109,7 @@ class RunPlan:
     backoff_step_ms: float = 0.0     # 0.3.9: fixed exposure steps down by this much after a saturated slot (0 = off)...
     backoff_min_ms: float = 10.0     # ...but never below this, and steps back up towards int_ms when the light allows
     dark_s_per_int: float = 5.0
+    reuse_background: bool = False
     pre_darks: bool = True
     post_darks: bool = True
     rotate_min: int = 60
@@ -356,15 +357,15 @@ def estimates(plan: RunPlan, n_pixels: int, dev_min_us: int, dev_max_us: int,
     b_int = min(burst_us(plan, dev_min_us, dev_max_us), lad[-1])
     per_spec = n_pixels * 4
     slots = dur / plan.slot_s
-    slot_bytes = slots * per_spec * (2 if plan.store_sd else 1)
+    slot_bytes = slots * per_spec * (3 if plan.store_sd else 2)
     burst_scans = (dur if plan.save_all_frames else len(bursts) * plan.burst_s) * 1e6 / (lad[-1] if plan.save_all_frames else b_int)
     lit = burst_scans                 # bursts expected to run: a burst in the dark is skipped
     if bursts and plan.burst_min_counts >= -100 and (plan.site_lat, plan.site_lon) != (0.0, 0.0):
         el = solar_elevation(np.array([b.astimezone(dt.timezone.utc).replace(tzinfo=None) for b in bursts], dtype="datetime64[ns]"), plan.site_lat, plan.site_lon)
         lit = float((el > 0).sum()) * plan.burst_s * 1e6 / b_int
     dark_scans = sum(dark_scan_count(u, plan.dark_s_per_int) for u in dl) * (int(plan.pre_darks) + int(plan.post_darks))
-    total = slot_bytes + (burst_scans + dark_scans) * per_spec
-    expected = slot_bytes * EXPECTED_SLOT_RATIO + (lit * RAW_FRAME_DUTY + dark_scans) * per_spec * EXPECTED_RAW_RATIO
+    total = slot_bytes + (2 * burst_scans + dark_scans) * per_spec
+    expected = slot_bytes * EXPECTED_SLOT_RATIO + (2 * lit * RAW_FRAME_DUTY + dark_scans) * per_spec * EXPECTED_RAW_RATIO
     try:
         path = Path(plan.out_dir)
         free = shutil.disk_usage(path if path.exists() else path.anchor).free if plan.out_dir else float("nan")

@@ -71,7 +71,10 @@ def check_window(folder):
         assert live.get_ylim()[1] > 30_000
         window.cb_edges.setChecked(False)
 
+        window.darks = {50000: np.full(2068, 12.5)}
+        window.cb_dark.setChecked(False)
         window._start_repeat_save(folder, 3, 1)
+        assert window.repeat_bar.value() == 1 and "33%" in window.repeat_bar.format()
         window._save_next_spectrum()  # Same scan, must wait.
         assert len(list(folder.glob("*.dpt"))) == 1
         for _ in range(2):
@@ -79,6 +82,12 @@ def check_window(folder):
             window._save_next_spectrum()
         assert window._repeat_save is None
         records = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(folder.glob("*.json"))]
+        assert window.repeat_panel.isHidden()
+        for record in records:
+            raw, corrected = [np.loadtxt(folder / record["count_files"][k], delimiter=",")[:, 1]
+                              for k in ("raw", "corrected")]
+            np.testing.assert_equal(raw, window.latest)
+            np.testing.assert_equal(corrected, raw - 12.5)
         assert len(records) == 3 and len({m["scan_time_local"] for m in records}) == 3
         assert [m["series"]["index"] for m in records] == [1, 2, 3]
         assert all(len(m["raw_counts"]) == 2068 and m["raw_counts"][0] == 30_000 for m in records)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import json
 from pathlib import Path
 
 import h5py
@@ -122,6 +123,80 @@ def _run_dark_sets(files, *, only=None, wavelength=None, night=False):
     return sets
 
 
+def latest_background(folder, plan, device, wavelength, integrations):
+    """Search standalone and paired archives under Save in, newest acquisition first."""
+    root = folder.parents[2] if plan.dual_run_id else folder.parent
+    result = find_background(root, device, wavelength, integrations, exclude=folder)
+    if result:
+        result.update(target_run=folder.name, series_id=plan.series_id)
+        write_json_atomic(folder / INHERITED_DARK_FILE, result)
+
+
+def find_background(root, device, wavelength, integrations, *, exclude=None):
+    if not device.get("serial") or not device.get("kind"):
+        return None
+    signature = {k: device.get(k) for k in DARK_DEVICE_FIELDS}
+    candidates = []
+    errors = (KeyError, OSError, TypeError, ValueError, RuntimeError, IndexError, AttributeError)
+    paths = list(root.glob("*/run_metadata.json"))
+    for manifest in root.glob("*/dual_run.json"):
+        paths.extend(manifest.parent.glob("*/*/run_metadata.json"))
+    for path in paths:
+        parent = path.parent
+        if parent == exclude:
+            continue
+        try:
+            meta = read_json(path) or {}
+            if signature != {k: meta["device"].get(k) for k in DARK_DEVICE_FIELDS}:
+                continue
+            state = read_json(parent / "run_state.json") or meta
+            for record in state.get("dark_sets", []):
+                label = record.get("label")
+                if not record.get("complete") or record.get("error"):
+                    continue
+                if label == "night":
+                    if record.get("covered") is not False or record.get("hdf5_group") != "night_spectra":
+                        continue
+                elif label not in ("pre", "manual", "post") or not (
+                        record.get("covered", True) and record.get("use_for_background", True)):
+                    continue
+                candidates.append((dt.datetime.fromisoformat(record["end_local"]).timestamp(), parent, meta, record))
+            for late in parent.glob("spectra_late_*.h5"):
+                with h5py.File(late, "r") as h:
+                    info = json.loads(h.attrs["device_info"])
+                    if (not h.attrs["complete"] or not h.attrs["input_covered"]
+                            or signature != {k: info.get(k) for k in DARK_DEVICE_FIELDS}):
+                        continue
+                    record = dict(label="late_covered", session=int(h["dark_scans/session"][0]),
+                                  n_scans=len(h["dark_scans/session"]), end_local=h.attrs["end_local"])
+                    candidates.append((dt.datetime.fromisoformat(record["end_local"]).timestamp(), parent, meta, record))
+        except errors:
+            continue
+
+    result = None
+    missing = set(integrations)
+    for _, parent, meta, record in sorted(candidates, key=lambda item: item[0], reverse=True):
+        try:
+            ref = _session_reference(parent, meta, record, wavelength, missing)
+        except errors:
+            continue
+        if not ref:
+            continue
+        ref["source_run"] = parent.relative_to(root).as_posix()
+        if result is None:
+            result = dict(ref, device=signature, previous_day=None,
+                          wavelength_sha256=wavelength_digest(wavelength),
+                          sources={}, fallback=True)
+        for us in ref["mean_counts"]:
+            result["sources"][us] = {k: ref[k] for k in ("source_run", "label", "session", "acquired_local")}
+        for key in ("mean_counts", "floor_counts", "scan_counts"):
+            result[key].update(ref[key])
+        missing.difference_update(ref["mean_counts"])
+        if not missing:
+            break
+    return result
+
+
 def inherit_post_dark(folder, previous_day, plan, device, wavelength, integrations):
     """Publish a compact reference before the child is registered. The source frames stay in their original files."""
     if not plan.series_id:
@@ -176,7 +251,7 @@ def inherit_post_dark(folder, previous_day, plan, device, wavelength, integratio
 
 def _session_reference(parent, meta, record, wavelength, integrations):
     key = record["session"], record["label"]
-    files = sorted(p for p in parent.glob("spectra_*.h5") if not p.name.startswith("spectra_late_"))
+    files = sorted(p for p in parent.glob("spectra_*.h5") if p.name.startswith("spectra_late_") == (key[1] == "late_covered"))
     scans = _run_dark_sets(files, only=key, wavelength=wavelength, night=key[1] == "night").get(key, {})
     counts = {u: len(frames) for u, frames in scans.items()}
     if not counts or sum(counts.values()) != record["n_scans"]:
@@ -201,7 +276,10 @@ def _session_reference(parent, meta, record, wavelength, integrations):
 def inherited_dark(folder, wavelength, device, series_id, previous_day, *, reference=None):
     if reference is None:
         reference = read_json(folder / INHERITED_DARK_FILE)
-    if (not isinstance(reference, dict) or not series_id or not previous_day
+    if not isinstance(reference, dict):
+        return None
+    standalone = previous_day is None and reference.get("target_run") == folder.name
+    if (not (standalone or (series_id and previous_day))
             or reference.get("series_id") != series_id or reference.get("previous_day", reference.get("source_run")) != previous_day
             or reference.get("wavelength_sha256") != wavelength_digest(wavelength)):
         return None
@@ -219,6 +297,10 @@ def inherited_dark(folder, wavelength, device, series_id, previous_day, *, refer
         prefix = "last good" if reference.get("fallback") else "previous day's"
         source = (f"{prefix} {kind} ({reference['source_run']}, {label} session {reference['session']}, "
                   f"{reference['acquired_local']})")
+        if reference.get("sources"):
+            source = "Reused backgrounds: " + " | ".join(
+                f"{us} µs {s['label']} ({s['source_run']}, session {s['session']}, {s['acquired_local']})"
+                for us, s in reference["sources"].items())
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
     hot = reference.get("hot_pixels")

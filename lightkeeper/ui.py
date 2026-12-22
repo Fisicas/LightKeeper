@@ -415,6 +415,20 @@ class Window(Q.QMainWindow):
         root = Q.QWidget(); self.setCentralWidget(root)
         v = Q.QVBoxLayout(root); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
         v.addWidget(self._header())
+        self.repeat_panel = Q.QWidget()
+        line = Q.QHBoxLayout(self.repeat_panel)
+        line.setContentsMargins(12, 3, 12, 3)
+        self.repeat_device = Q.QLabel()
+        self.repeat_bar = Q.QProgressBar()
+        self.repeat_detail = Q.QLabel()
+        line.addWidget(self.repeat_device)
+        line.addWidget(self.repeat_bar, 1)
+        line.addWidget(self.repeat_detail)
+        self.repeat_panel.hide()
+        if self.workspace is None:
+            v.addWidget(self.repeat_panel)
+        self.repeat_clock = QtCore.QTimer(self)
+        self.repeat_clock.timeout.connect(self._repeat_progress)
         body = Q.QHBoxLayout(); body.setContentsMargins(0, 0, 0, 0); body.setSpacing(0); v.addLayout(body, 1)
         self.setup = self._left(); body.addWidget(self.setup)
         right = Q.QWidget()
@@ -811,8 +825,13 @@ class Window(Q.QMainWindow):
         self.run_days.setToolTip("Repeat the schedule on consecutive local dates. Each day gets its own run folder.")
         f.addRow("Number of days", self.run_days)
         events = list(SUN_EVENTS)
-        self.start_mode = Combo(); self.start_mode.addItems(["Now, after the pre-run darks", "At a set time", "At a sun event"])
-        self.start_mode.setCurrentIndex(2); f.addRow("Start", self.start_mode)
+        self.start_mode = Combo(); self.start_mode.addItems(["Now", "At a set time", "At a sun event"])
+        self.start_mode.setCurrentIndex(0); f.addRow("Start", self.start_mode)
+        self.cb_reuse = Q.QCheckBox("Reuse previous backgrounds")
+        self.cb_reuse.setToolTip("Skip pre-run darks. Search Save in for each detector and exact integration time. "
+                                 "Open-port night spectra can include outdoor light. Unmatched scans stay raw.")
+        self.cb_reuse.setChecked(True)
+        f.addRow("", self.cb_reuse)
         now = QtCore.QDateTime.currentDateTime()
         self.start_edit = DateTimeEdit(now.addSecs(600)); self.start_edit.setDisplayFormat("yyyy-MM-dd HH:mm"); self.start_edit.setCalendarPopup(True)
         f.addRow("Start time", self.start_edit)
@@ -864,12 +883,14 @@ class Window(Q.QMainWindow):
                                   "(about -100 at 10 ms), so 0 is about 100 counts above dark. Skips are logged.")
         f.addRow("Burst minimum", self.burst_min)
         self.cb_all = Q.QCheckBox("Save every frame")
-        self.cb_all.setToolTip("Keep every individual spectrum of the whole run, not only those in bursts. At 10 ms this is about "
-                               "20 GB a day after compression. Scheduled bursts are not needed then.")
+        self.cb_all.setToolTip("Keep all individual frames, including raw and corrected counts. "
+                               "Check the storage estimate on Schedule. Scheduled bursts are disabled.")
         self.cb_all.toggled.connect(lambda on: (self.burst_row1.setEnabled(not on), self.burst_row2.setEnabled(not on), self.burst_min.setEnabled(not on)))
         f.addRow("", self.cb_all)
         self.cb_pre = Q.QCheckBox("Before"); self.cb_post = Q.QCheckBox("After")
-        self.cb_pre.setChecked(True); self.cb_post.setChecked(True)
+        self.cb_post.setChecked(True)
+        self.cb_reuse.toggled.connect(lambda on: self.cb_pre.setChecked(not on))
+        self.cb_pre.toggled.connect(lambda on: self.cb_reuse.setChecked(False) if on else None)
         f.addRow("Dark sets", hbox(self.cb_pre, self.cb_post, stretch_first=False))
         self.cb_background = Q.QCheckBox("Collect a midnight spectrum")
         self.cb_background.setChecked(True)
@@ -945,7 +966,7 @@ class Window(Q.QMainWindow):
                     self.run_int, self.long_dark, self.backoff_step, self.backoff_min, self.burst_min):
             wdg.valueChanged.connect(self._update_schedule)
         self.run_exp.currentIndexChanged.connect(self._update_schedule)
-        for wdg in (self.cb_sd, self.cb_pre, self.cb_post, self.cb_background, self.cb_sky_background, self.cb_all):
+        for wdg in (self.cb_sd, self.cb_reuse, self.cb_pre, self.cb_post, self.cb_background, self.cb_sky_background, self.cb_all):
             wdg.toggled.connect(self._update_schedule)
         self.ladder_edit.editingFinished.connect(self._update_schedule)
         self._schedule_rows()
@@ -1029,7 +1050,9 @@ class Window(Q.QMainWindow):
         p = (last or {}).get("plan")
         if not p or last.get("_folder") == self._setup_from:
             return
-        self._apply_setup(last, last.get("_folder"), "Setup copied from the previous run")
+        defaults = dict(p, start_now=True, start_event="", start_local="", reuse_background=True,
+                        pre_darks=False, series_pre_darks=None)
+        self._apply_setup(dict(last, plan=defaults), last.get("_folder"), "Previous setup · start now")
 
     # 0.4.0: a setup from any earlier run: the Load setup menu, or a run_metadata.json / run folder dropped on the window
     @staticmethod
@@ -1172,6 +1195,7 @@ class Window(Q.QMainWindow):
                 put(k, lambda v, s=s: s.setValue(float(v)))
             put("auto_exposure", lambda v: self.run_exp.setCurrentIndex(1 if v else 0))
             put("ladder_ms", lambda v: self.ladder_edit.setText(",".join(f"{float(x):g}" for x in v)))
+            self.cb_reuse.setChecked(bool(p.get("reuse_background", False)))
             for k, c in (("edc", self.cb_edc), ("nlc", self.cb_nlc), ("store_sd", self.cb_sd), ("pre_darks", self.cb_pre),
                          ("post_darks", self.cb_post), ("auto_resume_logon", self.cb_logon), ("save_all_frames", self.cb_all)):
                 put(k, lambda v, c=c: c.setChecked(bool(v)))
@@ -1327,7 +1351,7 @@ class Window(Q.QMainWindow):
                                       "The export includes all detector channels and remembers the last chosen folder.")
         self.btn_save_spec.clicked.connect(self._save_spectrum); r.addWidget(self.btn_save_spec)
         self.btn_repeat_spec = Q.QPushButton("Repeat save…")
-        self.btn_repeat_spec.setToolTip("Save a series of distinct live scans as .dpt and .json files.")
+        self.btn_repeat_spec.setToolTip("Save distinct live scans plus raw and matched background-corrected counts.")
         self.btn_repeat_spec.clicked.connect(self._toggle_repeat_save); r.addWidget(self.btn_repeat_spec)
         self._repeat_timer = QtCore.QTimer(self)
         self._repeat_timer.setSingleShot(True)
@@ -1691,10 +1715,35 @@ class Window(Q.QMainWindow):
     def _start_repeat_save(self, folder, count, seconds):
         self._repeat_save = dict(folder=folder, count=count, interval_ms=round(seconds * 1000),
                                  saved=0, last=None, id=time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns() % 10**9:09d}")
+        self._repeat_save.update(started=time.monotonic(), last_save=None)
+        self.repeat_device.setText(f"{self.info.get('model', '')}  {self.info.get('serial', '')}")
+        self.repeat_bar.setRange(0, count)
+        self.repeat_panel.show()
+        self.repeat_clock.start(500)
+        self._repeat_progress()
         self.btn_repeat_spec.setText("Stop repeat")
         self._save_next_spectrum()
 
+    def _repeat_progress(self):
+        s = self._repeat_save
+        if s is None:
+            return
+        n, total = s["saved"], s["count"]
+        interval = max(s["interval_ms"] / 1000, (self.latest_int or 0) / 1e6)
+        if n > 1:
+            interval = max(interval, (s["last_save"] - s["first_save"]) / (n - 1))
+        elapsed = time.monotonic() - (s["last_save"] or s["started"])
+        seconds = max(1, int(np.ceil((total - n) * interval - min(elapsed, interval))))
+        minutes, sec = divmod(seconds, 60)
+        finish = dt.datetime.now() + dt.timedelta(seconds=seconds)
+        self.repeat_bar.setValue(n)
+        self.repeat_bar.setFormat(f"{n} / {total}   ·   {100*n//total}%")
+        self.repeat_detail.setText("Waiting for next scan" if elapsed > interval + 1 else
+                                   f"Collecting · ~{minutes//60:d}:{minutes%60:02d}:{sec:02d} left · finish ~{finish:%H:%M:%S}")
+
     def _stop_repeat_save(self, reason):
+        self.repeat_clock.stop()
+        self.repeat_panel.hide()
         series, self._repeat_save = self._repeat_save, None
         self._repeat_timer.stop()
         self.btn_repeat_spec.setText("Repeat save…")
@@ -1722,6 +1771,9 @@ class Window(Q.QMainWindow):
             self._remember_location("spectra_dir", str(series["folder"]))
         series["last"] = scan
         series["saved"] += 1
+        series["last_save"] = time.monotonic()
+        series.setdefault("first_save", series["last_save"])
+        self._repeat_progress()
         if series["saved"] >= series["count"]:
             self._stop_repeat_save("Repeat save complete")
         else:
@@ -1730,7 +1782,22 @@ class Window(Q.QMainWindow):
     def _spectrum_snapshot(self):
         """Capture the scan and settings before any file dialog can process newer scans."""
         us = int(self.latest_int or 0); raw = np.asarray(self.latest, float); y = raw.copy()
-        d = self.darks.get(us); sub = self.cb_dark.isChecked() and d is not None
+        d = self.darks.get(us)
+        source = self.dark_source
+        if d is None and self.state == "PREVIEW" and self.cb_reuse.isChecked() and self.wl_dev is not None:
+            root = self._output_dir()
+            cache = self._repeat_save.setdefault("references", {}) if self._repeat_save else {}
+            key = (root, us)
+            if root and key not in cache:
+                try:
+                    cache[key] = runview.find_background(Path(root), self.info, self.wl_dev, [us])
+                except OSError as exc:
+                    self._log(f"Background lookup failed: {exc}")
+                    cache[key] = None
+            if ref := cache.get(key):
+                d = np.asarray(ref["mean_counts"][us], float)
+                source = ref["sources"][us]
+        sub = self.cb_dark.isChecked() and d is not None
         if sub:
             y = y - d
         bridged = []
@@ -1739,8 +1806,8 @@ class Window(Q.QMainWindow):
         rate = self.cb_rate.isChecked() and us > 0
         if rate:
             y = y * 1e6 / us
-        return dict(time=self._spectrum_time(), integration=us, raw=raw, dark=d if sub else None,
-                    dark_source=self.dark_source if sub else None,
+        return dict(time=self._spectrum_time(), integration=us, raw=raw, dark=d if sub else None, matched_dark=d,
+                    dark_source=source if d is not None else None,
                     hot_cold_pixel_source=self.hot.get("source") if bridged and self.hot and self.hot.get("inherited") else None,
                     xy=np.column_stack((self._x(), y)), rate=rate, bridged=bridged, info=dict(self.info),
                     axis=self.axis_label, plan=self._plan(), label=self.label_edit.text().strip())
@@ -1756,7 +1823,10 @@ class Window(Q.QMainWindow):
             folder.mkdir(parents=True, exist_ok=True)
             original = path
             suffix = 2
-            while path.exists() or path.with_suffix(".json").exists():
+            counts_dir = folder / "counts"
+            matched = snapshot["matched_dark"]
+            while (path.exists() or path.with_suffix(".json").exists()
+                   or any((counts_dir / f"{path.stem}_{kind}.dpt").exists() for kind in ("raw", "corrected"))):
                 path = folder / f"{original.stem}_{suffix}{original.suffix}"
                 suffix += 1
             meta = dict(app=f"{APP_NAME} {VERSION}", file=path.name, columns=["wavelength_nm", "counts_per_s" if rate else "counts"],
@@ -1769,6 +1839,12 @@ class Window(Q.QMainWindow):
                         site=dict(lat=plan.site_lat, lon=plan.site_lon),
                         raw_counts=[round(float(v), 2) for v in snapshot["raw"]],
                         dark_counts=[round(float(v), 2) for v in d] if sub else None)
+            counts = {"raw": snapshot["raw"]}
+            if matched is not None:
+                counts["corrected"] = snapshot["raw"] - matched
+            meta["count_files"] = {k: f"counts/{path.stem}_{k}.dpt" for k in counts}
+            meta["background_matched"] = matched is not None
+            meta["matched_background_counts"] = matched.tolist() if matched is not None else None
             for key in ("dark_source", "hot_cold_pixel_source"):
                 if snapshot.get(key):
                     meta[key] = snapshot[key]
@@ -1791,6 +1867,14 @@ class Window(Q.QMainWindow):
                     with sidecar.open("x", encoding="utf-8") as details:
                         created.append(sidecar)
                         np.savetxt(spectrum, snapshot["xy"], delimiter=",", fmt=["%.4f", "%.4f"], header="\n".join(hdr), comments="# ")
+                        counts_dir.mkdir(exist_ok=True)
+                        for kind, values in counts.items():
+                            target = folder / meta["count_files"][kind]
+                            with target.open("x", encoding="utf-8") as output:
+                                created.append(target)
+                                title = "raw" if kind == "raw" else "raw minus matched background"
+                                np.savetxt(output, np.column_stack((snapshot["xy"][:, 0], values)), delimiter=",",
+                                           fmt="%.17g", header=f"{title}, wavelength_nm, counts; see ../{sidecar.name}")
                         json.dump(meta, details, indent=1, default=str)
             except Exception:
                 for incomplete in created:
@@ -1801,7 +1885,8 @@ class Window(Q.QMainWindow):
             return False
         self._log(f"spectrum saved: {path} ({us / 1000:g} ms, {'dark-subtracted' if sub else 'raw'}"
                   f"{', ' + str(len(bridged)) + ' hot/cold pixels bridged' if bridged else ''})")
-        self.statusBar().showMessage(f"Saved {path.name} in {folder}", 10000)
+        note = "raw and corrected counts" if matched is not None else "raw counts only, no matched background"
+        self.statusBar().showMessage(f"Saved {path.name} in {folder} · {note}", 10000)
         return True
 
     def _site_changed(self):
@@ -1853,8 +1938,11 @@ class Window(Q.QMainWindow):
                              + (" (longer than the shortest slot time)" if lvl == "warn" else "")))
         if plan.save_all_frames:
             out.append(("ok", f"Every frame saved: about {e['data_gb_expected']:.0f} GB for this run"))
+        if plan.reuse_background:
+            out.append(("warn", "Reuse matching backgrounds in Save in. Unmatched exposures stay raw."))
         if not (plan.pre_darks or plan.post_darks):
-            out.append(("bad", "No dark sets planned"))
+            if not plan.reuse_background:
+                out.append(("bad", "No dark sets planned"))
         elif len(dl) < 2:
             out.append(("warn", f"Darks at one integration time only ({dl[0]:g} ms): the dark-drift model needs two (set Long dark)"))
         else:
@@ -1966,7 +2054,7 @@ class Window(Q.QMainWindow):
                        edc=self.cb_edc.isChecked(), nlc=self.cb_nlc.isChecked(), store_sd=self.cb_sd.isChecked(),
                        burst_every_min=self.burst_every.value(), burst_offset_min=self.burst_off.value(), burst_s=self.burst_s.value(),
                        burst_max_int_ms=self.burst_int.value(), burst_min_counts=self.burst_min.value(), save_all_frames=self.cb_all.isChecked(),
-                       dark_s_per_int=self.dark_s.value(), pre_darks=self.cb_pre.isChecked(),
+                       dark_s_per_int=self.dark_s.value(), pre_darks=self.cb_pre.isChecked(), reuse_background=self.cb_reuse.isChecked(),
                        post_darks=self.cb_post.isChecked(), site_lat=self.lat.value(), site_lon=self.lon.value(),
                        auto_resume_logon=self.cb_logon.isChecked(), diffuser_id=self.diff_edit.text().strip(),
                        fiber_id=self.fiber_edit.text().strip(),
@@ -2013,13 +2101,14 @@ class Window(Q.QMainWindow):
                 return
             plan.label = first_day_label(plan.label)
         self.tabs.setCurrentIndex(3)
-        txt = (f"Label: {plan.label}\nStart: {'now (after pre-run darks)' if plan.start_now else e['start'].strftime('%Y-%m-%d %H:%M:%S')}"
+        start_text = "now (after pre-run darks)" if plan.pre_darks else "now"
+        txt = (f"Label: {plan.label}\nStart: {start_text if plan.start_now else e['start'].strftime('%Y-%m-%d %H:%M:%S')}"
                f"{'  (' + plan.start_event + f' {plan.start_offset_min:+g} min)' if plan.start_event and not plan.start_now else ''}\n"
                f"{'Stop event: ' + plan.stop_event + f' {plan.stop_offset_min:+g} min' + chr(10) if plan.stop_event else ''}"
                f"Stop: {e['stop']:%Y-%m-%d %H:%M}  ({e['duration_h']:.2f} h, {e['slots']:,} slots of {plan.slot_s:g} s)\n"
                + ("Every frame saved\n" if plan.save_all_frames else f"Bursts: {len(e['bursts'])} × {plan.burst_s:g} s at {e['burst_int_ms']:g} ms\n") +
                f"Exposure: {'automatic, ' + ', '.join(f'{x:g}' for x in e['ladder_ms']) + ' ms' if plan.auto_exposure else 'fixed at ' + format(plan.int_ms, 'g') + ' ms' + _backoff_txt(plan)}\n"
-               f"Dark sets: {'pre ' if plan.pre_darks else ''}{'post' if plan.post_darks else ''} · ~{e['dark_session_s']:.0f} s each at {', '.join(f'{x:g}' for x in e['dark_ladder_ms'])} ms\n"
+               f"Dark sets: {'reuse previous where matched (otherwise raw) · ' if plan.reuse_background else ''}{'pre ' if plan.pre_darks else ''}{'post' if plan.post_darks else ''} · ~{e['dark_session_s']:.0f} s each at {', '.join(f'{x:g}' for x in e['dark_ladder_ms'])} ms\n"
                f"Estimated data for this day: about {e['data_gb_expected']:.2f} GB (free {e['disk_free_gb']:.0f} GB)")
         if plan.run_days > 1:
             txt += (f"\n{plan.run_days} consecutive local dates, one folder per day. "
@@ -3107,7 +3196,7 @@ class Window(Q.QMainWindow):
                                   "changes here apply to the next run.")
         else:
             self.when_lbl.setText(f"Records {t0:%a %H:%M:%S} to {t1:%a %H:%M:%S}, {e['duration_h']:.2f} h.")
-        start_txt = "Now, after the pre-run darks" if plan.start_now and not running else f"{t0:%a %d %b, %H:%M:%S %Z}"
+        start_txt = "Now" if plan.start_now and not running else f"{t0:%a %d %b, %H:%M:%S %Z}"
         if plan.start_event and not plan.start_now:
             start_txt += f"<br><span style='color:{TEXT2}'>{plan.start_event}, {plan.start_offset_min:+g} min</span>"
         stop_txt = f"{t1:%a %d %b, %H:%M:%S %Z}"
@@ -3119,7 +3208,7 @@ class Window(Q.QMainWindow):
                 ("Exposure", f"Automatic, {', '.join(f'{x:g}' for x in e['ladder_ms'])} ms, starting at {plan.int_ms:g} ms"
                              if plan.auto_exposure else f"Fixed at {plan.int_ms:g} ms" + _backoff_txt(plan)),
                 ("Dark times", f"{', '.join(f'{x:g}' for x in e['dark_ladder_ms'])} ms"),
-                ("Dark sets", f"{' and '.join(x for x, on in (('before', plan.pre_darks), ('after', plan.post_darks)) if on) or 'none'}, "
+                ("Dark sets", ("Reuse matched backgrounds. " if plan.reuse_background else "") + f"{' and '.join(x for x, on in (('before', plan.pre_darks), ('after', plan.post_darks)) if on) or 'none'}, "
                               f"about {e['dark_session_s']:.0f} s each ({e['dark_scans_total']:,} scans)"),
                 ("Bursts", f"{len(e['bursts'])} of {plan.burst_s:g} s at {e['burst_int_ms']:g} ms" + (f": {bursts}" if bursts else "")),
                 ("Data for this day", f"About {e['data_gb_expected']:.2f} GB; {e['disk_free_gb']:.0f} GB free"),

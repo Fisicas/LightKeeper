@@ -1,4 +1,4 @@
-"""GUI check (0.3.12): the Start dialog's schedule defaults to nautical dawn to nautical dusk with no offsets, and those
+"""GUI check: default to Now and verify that optional nautical dawn and dusk
 resolve to the expected times at a stand-in site. Off-screen, no hardware, temporary LIGHTKEEPER_HOME.
 Run:  set QT_QPA_PLATFORM=offscreen & python -X utf8 tests/gui_schedule_defaults.py"""
 import datetime as dt
@@ -29,7 +29,11 @@ def check(name, cond, got=""):
     ok = ok and bool(cond)
 
 
-check("start is at a sun event", not plan.start_now and w.start_mode.currentIndex() == 2)
+check("start now with reuse", plan.start_now and plan.reuse_background and not plan.pre_darks)
+w.cb_reuse.setChecked(False)
+check("fresh pre-run darks", w._plan().pre_darks and not w._plan().reuse_background)
+w.start_mode.setCurrentIndex(2)
+plan = w._plan()
 check("start event", plan.start_event == "nautical dawn (-12°)", plan.start_event)
 check("start offset", plan.start_offset_min == 0, plan.start_offset_min)
 check("stop event", plan.stop_event == "nautical dusk (-12°)", plan.stop_event)

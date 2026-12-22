@@ -99,6 +99,16 @@ view omits detector padding and joins the neighboring measured points across up 
 The paired workspace uses SeaBreeze for both instruments. The Maya wavelength grid and detector count scale can differ
 from an OceanDirect run. Resume uses the stored backend and detector axis to protect each existing run.
 
+## Backgrounds and repeat saves
+
+LightKeeper searches standalone and paired runs under **Save in** for each serial, detector configuration, native wavelength axis and exact integration time. It uses the most recently completed compatible covered or open-port night set for each exposure. Outdoor light can contribute to night spectra. Check the age and conditions in `inherited_dark.json` before interpreting differences. New measurements can use a fresh covered set instead.
+
+HDF5 keeps raw detector counts in `blocks/mean` and `burst/spectrum`. The corresponding `mean_corrected` and `spectrum_corrected` arrays contain raw minus the matched mean background at acquisition time, in counts. Missing matches have `background_matched=0` and NaN corrected values. No interpolation, masking or time normalization is applied to these arrays. Saving both increases storage, particularly with **Save every frame**.
+
+In live view, choose **Repeat save…** on each instrument tab. Each active series shows the number of distinct scans saved, percent complete and estimated time remaining. Additional detected Maya2000 Pro and USB650 units have live preview tabs. Disconnect additional previews before launching or resuming a scheduled pair. The combined plot and paired recorder use the two primary instruments.
+
+Single and repeated saves retain the selected display processing in the main DPT. The JSON links to full-channel raw and, when available, background-subtracted DPT files in `counts/`. Both use the selected wavelength axis in nm and counts without pixel bridging or rate conversion. A matched live dark takes priority over archive reuse.
+
 ## Quick start
 
 On a 64-bit Intel or AMD PC running Windows 10 or 11, download `LightKeeper-0.6.0-Windows-x64-Setup.exe` and double-click it.
@@ -111,8 +121,7 @@ See [Windows setup](docs/windows.md) or the [Ubuntu setup and USB instructions](
    settings home (`LIGHTKEEPER_HOME`, or the default local app-data folder); background recording continues independently.
 2. **Live view.** Connect, start the live view, aim the fiber and check the exposure.
 3. **Plan.** Enter the label, site, daily start and stop, and **Number of days**. Check the **Schedule** tab. A series writes a dated folder and numbered spectra files for each day, beginning with `day_01` for a new label.
-4. **Start run…** Cover the input for the pre-run dark set. Uncover it when asked, then press **Continue**. The run
-   waits in STANDBY until the start time.
+4. **Start run…** New setups default to **Now** and **Reuse previous backgrounds**. Check the stop time, especially after dusk. Select a clock time or a sun event to schedule a later start. Clear reuse for fresh pre-run darks, then follow the cover and uncover prompts. Explicitly loading a setup restores its schedule.
 5. **Midnight spectra.** Select **After** and **Collect a midnight spectrum**. If the post-run dark is deferred, the recorder offers 600 seconds to choose a covered dark. Choose Yes, remove the fiber, cap the spectrometer opening and confirm when ready. If you decline or the timer expires, leave the fiber connected. The next day uses the open-port night background, including any outdoor light. If capture fails, LightKeeper retains the last compatible background in this series. Subtraction defaults on in the individual and combined views. Raw scans stay unchanged.
 6. **Later covered darks.** Use the dark control during acquisition, or open **More → Add covered dark to a finished run…** and select the day's folder.
 

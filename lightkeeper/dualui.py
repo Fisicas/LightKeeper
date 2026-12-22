@@ -25,6 +25,7 @@ SHARED_FIELDS = {
     "out_edit": ("textChanged", "text", "setText"),
     "run_days": ("valueChanged", "value", "setValue"),
     "slot_spin": ("valueChanged", "value", "setValue"),
+    "cb_reuse": ("toggled", "isChecked", "setChecked"),
     "start_mode": ("currentIndexChanged", "currentIndex", "setCurrentIndex"),
     "stop_mode": ("currentIndexChanged", "currentIndex", "setCurrentIndex"),
     "start_event": ("currentIndexChanged", "currentIndex", "setCurrentIndex"),
@@ -58,8 +59,8 @@ def startup_workspace(argv):
     if os.environ.get("LIGHTKEEPER_AUTOCONNECT", "1") == "0":
         return False, [], None
     choices, error = list_devices(True, paired=True)
-    roles = {paired_device_role(label) for identifier, label in choices if isinstance(identifier, str)}
-    return all(key in roles for key in INSTRUMENTS), choices, error
+    devices = {identifier for identifier, label in choices if isinstance(identifier, str) and paired_device_role(label)}
+    return len(devices) >= 2, choices, error
 
 
 def normalized_trace(wavelength, counts, valid):
@@ -116,6 +117,9 @@ class DualWindow(Q.QMainWindow):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
         self._toolbar(outer)
+        self.extra_previews = {}
+        self.progress_rows = Q.QVBoxLayout()
+        outer.addLayout(self.progress_rows)
         self.pages = Q.QStackedWidget()
         outer.addWidget(self.pages, 1)
         self.windows = {}
@@ -123,6 +127,7 @@ class DualWindow(Q.QMainWindow):
             location_saved = self.settings.contains(f"instruments/{key}/out_dir_location")
             page = ui.Window(auto_confirm=auto_confirm, progress=progress, workspace=self, stream_key=key)
             self.windows[key] = page
+            self.progress_rows.addWidget(page.repeat_panel)
             self.pages.addWidget(page)
             page.btn_start.setText("Start both…")
             page.btn_stop.setText("Stop both")
@@ -369,7 +374,7 @@ class DualWindow(Q.QMainWindow):
         self.pages.setCurrentIndex(index)
         if index < len(self.windows):
             self._shared_source = list(self.windows)[index]
-        else:
+        elif index == len(self.windows):
             self._draw_overlay()
 
     def startup_finished(self):
@@ -391,8 +396,44 @@ class DualWindow(Q.QMainWindow):
         return self.pair is None or (session.get("dual_run_id") == self.pair.run_id
                                      and session.get("serial") == self.pair.streams[key].serial)
 
+    def _extra_busy(self, role=None):
+        return any((page.engine.state != "DISCONNECTED" or page._pending_connect)
+                   for (key, _), page in self.extra_previews.items() if role is None or key == role)
+
+    def _preview_choices(self, role, choices):
+        """Reserve one serial for the paired recorder and give every other unit a live tab."""
+        real = dict((i, label) for i, label in choices if isinstance(i, str) and paired_device_role(label) == role)
+        primary = self.windows[role].dev_combo.currentData()
+        if primary not in real:
+            last = self.windows[role].settings.value("last_serial", "")
+            primary = next((i for i in real if i.partition(":")[2] == last), next(iter(real), None))
+        real.pop(primary, None)
+        for key, page in list(self.extra_previews.items()):
+            if key[0] == role and key[1] not in real:
+                self.tabs.removeTab(self.pages.indexOf(page))
+                self.pages.removeWidget(page)
+                page.close()
+                page.repeat_panel.deleteLater()
+                page.deleteLater()
+                del self.extra_previews[key]
+        for identifier, label in real.items():
+            if (role, identifier) in self.extra_previews:
+                continue
+            serial = identifier.partition(":")[2]
+            page = ui.Window(auto_confirm=self.auto_confirm, workspace=self, stream_key=f"preview_{role}_{serial}")
+            self.extra_previews[role, identifier] = page
+            self.progress_rows.addWidget(page.repeat_panel)
+            self.pages.addWidget(page)
+            index = self.tabs.addTab(f"{INSTRUMENTS[role].label} · {serial}")
+            self.tabs.setTabToolTip(index, "Live preview and repeat saves only")
+            for button in (page.btn_start, page.btn_resume, page.btn_stop):
+                button.hide()
+            page.dev_combo.addItem(label, identifier)
+            page._auto_connect()
+        return [(i, label) for i, label in choices if i not in real]
+
     def _has_preview(self):
-        return any(page.engine.state != "DISCONNECTED" or page._pending_connect for page in self.windows.values())
+        return self._extra_busy() or any(page.engine.state != "DISCONNECTED" or page._pending_connect for page in self.windows.values())
 
     def _has_recorder(self):
         return any(page.link or page._expect_attach for page in self.windows.values())
@@ -402,16 +443,17 @@ class DualWindow(Q.QMainWindow):
             self.statusBar().showMessage("Device refresh is available when both recorders are idle.", 8000)
             return
         roles = tuple(key for key, page in self.windows.items()
-                      if page.engine.state == "DISCONNECTED" and not page._pending_connect)
+                      if page.engine.state == "DISCONNECTED" and not page._pending_connect and not self._extra_busy(key))
         if not roles:
             return
         self._next_discovery = time.monotonic() + 8
         choices, diagnostic = list_devices(True, paired=True, roles=roles) if supplied is None else (supplied, error)
         for key in roles:
             page = self.windows[key]
+            available = self._preview_choices(key, choices)
             current = page.dev_combo.currentData()
             page.dev_combo.clear()
-            for identifier, label in choices:
+            for identifier, label in available:
                 if paired_device_role(label) == key:
                     page.dev_combo.addItem(label, identifier)
             if not page.dev_combo.count():
@@ -431,6 +473,8 @@ class DualWindow(Q.QMainWindow):
             set_window_holds(holds)
         recording = self._has_recorder()
         self.start_button.setEnabled(self._ready())
+        for page in self.extra_previews.values():
+            page.btn_connect.setEnabled(not recording and not self._launching and page.state in ("DISCONNECTED", "IDLE", "PREVIEW"))
         self.stop_button.setVisible(recording)
         self.stop_button.setEnabled(not self._launching and recording)
         statuses = []
@@ -458,7 +502,7 @@ class DualWindow(Q.QMainWindow):
             self._draw_overlay()
 
     def _ready(self):
-        return (not self._launching and self.archive is None and not self._has_recorder()
+        return (not self._launching and self.archive is None and not self._has_recorder() and not self._extra_busy()
                 and all(page.state in ("IDLE", "PREVIEW") and page.info.get("serial") and page.wl_dev is not None
                         for page in self.windows.values()))
 
@@ -498,7 +542,7 @@ class DualWindow(Q.QMainWindow):
             messages.append(f"{INSTRUMENTS[key].label} [{instrument.info['serial']}], "
                             f"fiber {plan.fiber_id or 'unspecified'} · {plan.int_ms:g} ms "
                             f"({'automatic' if plan.auto_exposure else 'fixed'}) · "
-                            f"{'pre-run darks' if plan.pre_darks else 'no pre-run darks'}, "
+                            f"{'reuse matched backgrounds (otherwise raw)' if plan.reuse_background else 'pre-run darks' if plan.pre_darks else 'no pre-run darks'}, "
                             f"{'post-run darks' if plan.post_darks else 'no post-run darks'}")
             plan.resolved_start_local = start.isoformat()
             plan.resolved_stop_local = stop.isoformat()
@@ -517,6 +561,9 @@ class DualWindow(Q.QMainWindow):
         return common, streams, summary
 
     def start_pair(self):
+        if self._extra_busy():
+            self.statusBar().showMessage("Disconnect additional live previews before starting the paired recorders.", 8000)
+            return
         if not self._ready():
             self.statusBar().showMessage("Connect both instruments before starting a paired run.", 8000)
             return
@@ -608,6 +655,8 @@ class DualWindow(Q.QMainWindow):
             self._warn(exc)
 
     def _resume_pair(self, pair):
+        if self._extra_busy():
+            raise ValueError("Disconnect additional live previews before resuming the paired recorders.")
         if self._has_recorder() and (self.pair is None or self.pair.root != pair.root):
             raise ValueError("This window is already attached to a different pair.")
         commands = pair.resume_commands()
@@ -927,13 +976,14 @@ class DualWindow(Q.QMainWindow):
             self._exit_full.setEnabled(True)
 
     def closeEvent(self, event):
-        if self._launching or any(page.engine.state in ("DARK", "LAMP") for page in self.windows.values()):
+        pages = [*self.windows.values(), *self.extra_previews.values()]
+        if self._launching or any(page.engine.state in ("DARK", "LAMP") for page in pages):
             event.ignore()
             return
         if self._has_recorder() and not self.auto_confirm:
             Q.QMessageBox.information(self, APP_NAME, "Both background recorders keep running after this window closes.")
         self._timer.stop()
-        for page in self.windows.values():
+        for page in pages:
             page.close()
         if self._watchdog_holds:
             set_window_holds(False)

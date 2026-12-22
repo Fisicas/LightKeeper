@@ -292,10 +292,13 @@ class TestPlanning(unittest.TestCase):
         e = estimates(RunPlan(burst_every_min=15, burst_offset_min=7, burst_s=60, **kw), 2068, 8000, 65_000_000)
         self.assertEqual(e["burst_int_ms"], 10.0)
         self.assertLess(e["data_gb_expected"], e["data_gb_uncompressed"])
-        self.assertTrue(1.0 < e["data_gb_expected"] < 3.5, e["data_gb_expected"])
+        self.assertTrue(1.0 < e["data_gb_expected"] < 4.5, e["data_gb_expected"])
         a = estimates(RunPlan(save_all_frames=True, **kw), 2068, 8000, 65_000_000)
         self.assertEqual(a["bursts"], [])
-        self.assertTrue(15 < a["data_gb_expected"] < 30, a["data_gb_expected"])
+        # Raw and corrected frame arrays, plus two slot means and the slot SD.
+        expected_values = 2 * a["burst_scans"] + 3 * a["slots"] + a["dark_scans_total"]
+        self.assertAlmostEqual(a["data_bytes"], expected_values * 2068 * 4, delta=4 * 2068 * 3)
+        self.assertTrue(40 < a["data_gb_expected"] < 45, a["data_gb_expected"])
 
 
 def wait_for(engine, pred, timeout, sink):
