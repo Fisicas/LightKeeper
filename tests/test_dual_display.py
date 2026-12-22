@@ -49,7 +49,9 @@ class DualDisplayTests(unittest.TestCase):
         self.usb.darks = {50_000: np.full(2048, 20.)}
         self.maya.valid[11] = False
         self.maya.cb_edges.setChecked(True)
-        window.overlay_dark.setChecked(True)
+        self.assertTrue(window.overlay_dark.isChecked())
+        self.assertTrue(self.maya.cb_dark.isChecked())
+        window._overlay_options_changed()
         maya_line, usb_line = window.lines.values()
         y = maya_line.get_ydata()
         self.assertTrue(np.isnan(y[:10]).all())

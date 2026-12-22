@@ -266,7 +266,8 @@ class DualWindow(Q.QMainWindow):
         self.overlay_normalize.toggled.connect(self._overlay_options_changed)
         controls.addWidget(self.overlay_normalize)
         self.overlay_dark = Q.QCheckBox("Subtract matched darks")
-        self.overlay_dark.setToolTip("Subtract each instrument's own dark at exactly its spectrum's integration time.")
+        self.overlay_dark.setChecked(True)
+        self.overlay_dark.setToolTip("Subtract each instrument's matched covered dark or open-port night background.")
         self.overlay_dark.toggled.connect(self._overlay_options_changed)
         controls.addWidget(self.overlay_dark)
         self.overlay_cursor_toggle = Q.QCheckBox("Cursor")
@@ -863,7 +864,7 @@ class DualWindow(Q.QMainWindow):
                 if sample.int_us:
                     detail += f" · {sample.int_us / 1000:g} ms"
                 if sample.dark is None:
-                    detail += " · no matched dark"
+                    detail += " · RAW (no matched dark)"
                 elif self.overlay_dark.isChecked():
                     detail += f" · subtracted {sample.dark_source or 'matched dark'}"
                 else:

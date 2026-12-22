@@ -98,19 +98,20 @@ def _usable_session(key, completed):
     return key in completed
 
 
-def _run_dark_sets(files, *, only=None, wavelength=None):
+def _run_dark_sets(files, *, only=None, wavelength=None, night=False):
     sets: dict[tuple, dict] = {}
     files = list(files)
+    table = "night_spectra" if night else "dark_scans"
     completed = _completed_sessions(Path(files[0]).parent) if files else None
     for f in files:
         with h5py.File(f, "r") as h:
-            if "dark_scans" in h:
-                g = h["dark_scans"]
+            if table in h:
+                g = h[table]
                 labels = g["label"].asstr()[:]
                 sessions, exposures = g["session"][:], g["int_us"][:]
                 for session, label in set(zip(sessions, labels)):
                     key = int(session), label
-                    if (only is not None and key != only) or not _usable_session(key, completed):
+                    if (only is not None and key != only) or (not night and not _usable_session(key, completed)):
                         continue
                     if wavelength is not None and not np.array_equal(h["wavelength_nm_device"][:], wavelength):
                         raise ValueError(f"Detector wavelength axis differs in {Path(f).name}")
@@ -123,33 +124,67 @@ def _run_dark_sets(files, *, only=None, wavelength=None):
 
 def inherit_post_dark(folder, previous_day, plan, device, wavelength, integrations):
     """Publish a compact reference before the child is registered. The source frames stay in their original files."""
-    if not plan.series_id or not previous_day or Path(previous_day).name != previous_day or previous_day in (".", ".."):
+    if not plan.series_id:
         return
-    parent = folder.parent / previous_day
-    journal = read_json(parent / "run_state.json") or {}
-    if (journal.get("series_id") != plan.series_id or journal.get("day_index") != plan.day_index - 1
-            or journal.get("serial") != device["serial"] or journal.get("next_day_dir") != folder.name
-            or journal.get("phase") != "ROLLOVER" or journal.get("status") not in ("open", "closed")
-            or not journal.get("uncovered")):
-        return
-    record = next((s for s in reversed(journal.get("dark_sets", [])) if s.get("label") == "post"
-                   and s.get("complete") and s.get("covered") and s.get("use_for_background") and not s.get("error")), None)
-    if record is None:
-        return
-    meta = read_json(parent / "run_metadata.json") or {}
     signature = {k: device.get(k) for k in DARK_DEVICE_FIELDS}
-    if signature != {k: meta.get("device", {}).get(k) for k in DARK_DEVICE_FIELDS}:
-        raise ValueError("The previous day's dark has different detector settings")
-    key = record["session"], "post"
+    child, day, name = folder.name, plan.day_index, previous_day
+    rejected = []
+    # Follow only reciprocal links. Older runs may predate automatic night inheritance.
+    while name and Path(name).name == name and name not in (".", ".."):
+        parent = folder.parent / name
+        journal = read_json(parent / "run_state.json") or {}
+        meta = read_json(parent / "run_metadata.json") or {}
+        if (journal.get("series_id") != plan.series_id or not 1 <= journal.get("day_index", 0) < day
+                or journal.get("serial") != device["serial"] or journal.get("next_day_dir") != child
+                or journal.get("phase") != "ROLLOVER" or journal.get("status") not in ("open", "closed")
+                or not journal.get("uncovered")
+                or signature != {k: meta.get("device", {}).get(k) for k in DARK_DEVICE_FIELDS}):
+            break
+        for record in reversed(journal.get("dark_sets", [])):
+            label = record.get("label")
+            if not record.get("complete") or record.get("error"):
+                continue
+            if label == "night":
+                if record.get("covered") is not False or record.get("hdf5_group") != "night_spectra":
+                    continue
+            elif label not in ("post", "manual", "pre") or not (
+                    record.get("covered") and record.get("use_for_background")):
+                continue
+            try:
+                ref = _session_reference(parent, meta, record, wavelength, integrations)
+            except (KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
+                rejected.append(f"{name} {label}: {exc}")
+                continue
+            if ref:
+                ref.update(series_id=plan.series_id, device=signature, wavelength_sha256=wavelength_digest(wavelength))
+                break
+        else:
+            # A validated snapshot remains usable even if its original frames are offline.
+            prior = journal.get("previous_day")
+            ref = read_json(parent / INHERITED_DARK_FILE)
+            if not (ref and inherited_dark(parent, wavelength, device, plan.series_id, prior, reference=ref)
+                    and any(str(u) in ref["mean_counts"] for u in integrations)):
+                child, day, name = name, journal["day_index"], prior
+                continue
+        ref.update(previous_day=previous_day, fallback=name != previous_day or ref["source_run"] != name
+                   or day - journal["day_index"] > 1 or bool(rejected), rejected_sessions=rejected)
+        write_json_atomic(folder / INHERITED_DARK_FILE, ref)
+        return
+    if rejected:
+        raise ValueError(" | ".join(rejected))
+
+
+def _session_reference(parent, meta, record, wavelength, integrations):
+    key = record["session"], record["label"]
     files = sorted(p for p in parent.glob("spectra_*.h5") if not p.name.startswith("spectra_late_"))
-    scans = _run_dark_sets(files, only=key, wavelength=wavelength).get(key, {})
+    scans = _run_dark_sets(files, only=key, wavelength=wavelength, night=key[1] == "night").get(key, {})
     counts = {u: len(frames) for u, frames in scans.items()}
     if not counts or sum(counts.values()) != record["n_scans"]:
-        raise ValueError("The previous day's covered dark is missing archived scans")
+        raise ValueError("Incomplete archived background")
     means, floors = {}, {}
     for us in sorted(set(integrations) & scans.keys()):
         frames = np.asarray(scans[us], dtype=np.float32)
-        if not np.isfinite(frames).all():
+        if frames.shape[1:] != wavelength.shape or not np.isfinite(frames).all():
             raise ValueError(f"Non-finite values in the previous day's {us} µs dark")
         mean = frames.mean(axis=0, dtype=np.float64)
         floor = 5 * frames.std(axis=0, ddof=1, dtype=np.float64) if len(frames) > 1 else np.zeros_like(mean)
@@ -158,16 +193,16 @@ def inherit_post_dark(folder, previous_day, plan, device, wavelength, integratio
         return
     hot = next((h for h in (meta.get("hot_pixels") or {}).get("sets", [])
                 if (h.get("session"), h.get("label")) == key), None)
-    write_json_atomic(folder / INHERITED_DARK_FILE, dict(
-        source_run=previous_day, session=key[0], acquired_local=record["end_local"],
-        series_id=plan.series_id, device=signature, wavelength_sha256=wavelength_digest(wavelength),
-        scan_counts={u: counts[u] for u in means}, mean_counts=means, floor_counts=floors, hot_pixels=hot))
+    return dict(
+        source_run=parent.name, label=key[1], covered=key[1] != "night", session=key[0], acquired_local=record["end_local"],
+        scan_counts={u: counts[u] for u in means}, mean_counts=means, floor_counts=floors, hot_pixels=hot if key[1] != "night" else None)
 
 
-def inherited_dark(folder, wavelength, device, series_id, previous_day):
-    reference = read_json(folder / INHERITED_DARK_FILE)
+def inherited_dark(folder, wavelength, device, series_id, previous_day, *, reference=None):
+    if reference is None:
+        reference = read_json(folder / INHERITED_DARK_FILE)
     if (not isinstance(reference, dict) or not series_id or not previous_day
-            or reference.get("series_id") != series_id or reference.get("source_run") != previous_day
+            or reference.get("series_id") != series_id or reference.get("previous_day", reference.get("source_run")) != previous_day
             or reference.get("wavelength_sha256") != wavelength_digest(wavelength)):
         return None
     if reference.get("device") != {k: device.get(k) for k in DARK_DEVICE_FIELDS}:
@@ -179,7 +214,10 @@ def inherited_dark(folder, wavelength, device, series_id, previous_day):
                 any(arr.shape != wavelength.shape or not np.isfinite(arr).all()
                     for arr in (*means.values(), *floors.values()))):
             return None
-        source = (f"previous day's covered dark ({reference['source_run']}, post session {reference['session']}, "
+        label = reference.get("label", "post")
+        kind = "open-port night background" if label == "night" else "covered dark"
+        prefix = "last good" if reference.get("fallback") else "previous day's"
+        source = (f"{prefix} {kind} ({reference['source_run']}, {label} session {reference['session']}, "
                   f"{reference['acquired_local']})")
     except (AttributeError, KeyError, TypeError, ValueError):
         return None

@@ -12,7 +12,7 @@ def question(seconds):
             "The recorder will pause and ask you to remove the fiber and cover the spectrometer opening.\n\n"
             f"Time remaining: {seconds} seconds. If you decline or time runs out without Yes, "
             "leave the fiber connected. LightKeeper will save a raw spectrum that may contain outdoor "
-            "light pollution. It is archived for later analysis and excluded from background subtraction.")
+            "light pollution. It can be subtracted as the next day's background.")
 
 
 YES = "Yes — prepare covered dark"

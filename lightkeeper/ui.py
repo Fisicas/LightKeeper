@@ -874,7 +874,7 @@ class Window(Q.QMainWindow):
         self.cb_background = Q.QCheckBox("Collect a midnight spectrum")
         self.cb_background.setChecked(True)
         self.cb_background.setToolTip("Near local midnight you have 600 seconds to choose a covered detector dark. "
-                                      "If unattended, the recorder saves the raw open-port spectrum for later analysis only.")
+                                      "If unattended, the recorder saves the raw open-port spectrum as the next day's background. Outdoor light may contribute.")
         self.cb_post.toggled.connect(self.cb_background.setEnabled)
         f.addRow("", self.cb_background)
         self.cb_sky_background = Q.QCheckBox("Allow an earlier sky spectrum")
@@ -1314,6 +1314,7 @@ class Window(Q.QMainWindow):
         self.cb_cal = dm.addAction("Calibrated wavelength axis")
         for a in (self.cb_dark, self.cb_rate, self.cb_log, self.cb_mask, self.cb_edges, self.cb_cal):
             a.setCheckable(True)
+        self.cb_dark.setChecked(True)
         self.cb_edges.toggled.connect(self._fit_xy_now)
         self.cb_mask.setChecked(self.settings.value("hide_hot_pixels", True, type=bool)); self.cb_cal.setEnabled(False)
         self.cb_mask.toggled.connect(lambda on: (self.settings.setValue("hide_hot_pixels", on), self._draw_waterfall()))
@@ -2026,7 +2027,7 @@ class Window(Q.QMainWindow):
         if plan.auto_background:
             when = "after recording for the sky-facing USB650" if plan.early_sky_background else "near local midnight"
             txt += (f"\nIf you defer the post-run dark, a 600-second prompt appears {when}. "
-                    "An unattended open-port spectrum is archived for later analysis only.")
+                    "An unattended open-port spectrum can become the next day's background, including any outdoor light.")
         checks = self._preflight(plan, e)
         sym = {"ok": "✔", "warn": "⚠", "bad": "✖"}
         txt += "\n\nPre-flight checks\n" + "\n".join(f"{sym[lv]}  {t}" for lv, t in checks)
@@ -2742,7 +2743,7 @@ class Window(Q.QMainWindow):
         edge_info = f", {len(x) - len(xx)} terminal channels hidden" if len(xx) < len(x) else ""
         dark_info = "matched dark available" if d is not None else "no matched dark"
         if d is not None and self.dark_source:
-            dark_info = "matched dark from previous day"
+            dark_info = self.dark_source.split(" (", 1)[0] + (" subtracted" if self.cb_dark.isChecked() else " available")
         if hidden:
             hot_info = f"{hidden} hot/cold pixels hidden"
         elif not self.cb_mask.isChecked():

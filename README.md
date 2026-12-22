@@ -113,7 +113,7 @@ See [Windows setup](docs/windows.md) or the [Ubuntu setup and USB instructions](
 3. **Plan.** Enter the label, site, daily start and stop, and **Number of days**. Check the **Schedule** tab. A series writes a dated folder and numbered spectra files for each day, beginning with `day_01` for a new label.
 4. **Start run…** Cover the input for the pre-run dark set. Uncover it when asked, then press **Continue**. The run
    waits in STANDBY until the start time.
-5. **Midnight spectra.** Select **After** and **Collect a midnight spectrum**. If the post-run dark is deferred, the recorder offers 600 seconds to choose a covered dark. Choose Yes, remove the fiber, cap the spectrometer opening and confirm when ready. If you decline or the timer expires, leave the fiber connected. The recorder saves the raw open-port measurements for later analysis. Only covered darks can be used for subtraction.
+5. **Midnight spectra.** Select **After** and **Collect a midnight spectrum**. If the post-run dark is deferred, the recorder offers 600 seconds to choose a covered dark. Choose Yes, remove the fiber, cap the spectrometer opening and confirm when ready. If you decline or the timer expires, leave the fiber connected. The next day uses the open-port night background, including any outdoor light. If capture fails, LightKeeper retains the last compatible background in this series. Subtraction defaults on in the individual and combined views. Raw scans stay unchanged.
 6. **Later covered darks.** Use the dark control during acquisition, or open **More → Add covered dark to a finished run…** and select the day's folder.
 
 | Setting | Environment variable | Default |

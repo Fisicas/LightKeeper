@@ -865,6 +865,8 @@ class Engine(threading.Thread):
         c = self.ctx
         path = c["dir"] / runview.INHERITED_DARK_FILE
         if not path.is_file():
+            if c['meta'].get('previous_day'):
+                self.log('inherited_dark_unavailable', 'No compatible background in this series. Unmatched spectra remain raw.')
             return
         reference = runview.inherited_dark(c["dir"], self.dev.wavelengths, info, c["plan"].series_id,
                                            c["meta"].get("previous_day"))
@@ -1000,7 +1002,7 @@ class Engine(threading.Thread):
         if own_darks:
             self.emit("darks", darks={k: v.astype(np.float32) for k, v in self.darks.items()})
         else:
-            if (meta.get("previous_day") and not self.ctx["n_slots"] and st.get("phase") in ("IDLE", "STANDBY")
+            if (meta.get("previous_day") and not plan.pre_darks
                     and not (run_dir / runview.INHERITED_DARK_FILE).exists()):
                 self._prepare_inherited_dark(meta["previous_day"], info)
             self._restore_inherited_dark(info)
@@ -1101,9 +1103,9 @@ class Engine(threading.Thread):
         c = self.ctx
         when, model = record["end_local"], self.dev.model
         text = (f"Raw open-port night spectra saved at {when} on {model} for later analysis. "
-                "Outdoor lighting may contribute. A covered dark can be added later.")
+                "Eligible as the next day's background. Outdoor lighting may contribute. A covered dark can be added later.")
         notice = dict(text=text, acquired_local=when, session=record["session"], model=model,
-                      covered=False, use_for_background=False, dir=str(c["dir"]))
+                      covered=False, use_for_background=False, eligible_for_next_day=True, dir=str(c["dir"]))
         if c["meta"].get("background_notification") != notice:
             c["meta"]["background_notification"] = notice
             self._save_meta()
@@ -1119,7 +1121,7 @@ class Engine(threading.Thread):
         record = dict(session=sid, label=label, covered=covered, use_for_background=covered,
                       hdf5_group=table, complete=False, start_local=iso_local(wall_ns()))
         if not covered:
-            record.update(purpose="open_port_spectrum", port_state="presumed_open", consent=c.get("night_answer"),
+            record.update(purpose="open_port_spectrum", eligible_for_next_day=True, port_state="presumed_open", consent=c.get("night_answer"),
                           prompt_deadline=c.get("night_prompt_deadline"))
         c["dark_sets"].append(record)
         restore = self.dev.int_us

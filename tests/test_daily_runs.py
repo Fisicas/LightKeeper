@@ -90,11 +90,70 @@ class TestDailyRuns(unittest.TestCase):
         self.assertEqual(journal(child)["previous_day"], original.name)
         self.assertEqual(journal(child)["series_id"], journal(original)["series_id"])
         self.assertEqual(self.engine.ctx["t_start"].hour, 7)
-        self.assertEqual(self.engine.darks, {})
-        self.assertFalse((child / "inherited_dark.json").exists())
+        ref = json.loads((child / "inherited_dark.json").read_text())
+        self.assertFalse(ref["covered"])
+        self.assertEqual(ref["label"], "night")
+        self.assertEqual(ref["source_run"], original.name)
+        import h5py
+        frames = []
+        for path in original.glob("spectra_*.h5"):
+            with h5py.File(path) as data:
+                if "night_spectra" in data:
+                    g = data["night_spectra"]
+                    frames.extend(g["spectrum"][:][g["int_us"][:] == 8000])
+        np.testing.assert_allclose(self.engine.darks[8000], np.mean(frames, axis=0, dtype=float))
         self.engine._c_stop()
         self.engine._c_finish()
         self.assertIsNone(self.engine.ctx)
+
+    def test_missed_night_retains_original_reference_on_restart_and_replay(self):
+        first = self.start_run(run_days=3, int_ms=50, backoff_step_ms=0)
+        self.end_day()
+        self.clock.return_value = local(6, 0)
+        self.engine._tick_post_run()
+        self.clock.return_value = local(6, 0, 10)
+        self.engine._tick_post_run()
+        second = self.engine.ctx["dir"]
+        expected = self.engine.darks[50000].copy()
+        first.rename(first.with_name("offline"))
+        self.stop = local(6, 17)
+        self.end_day()
+        self.clock.return_value = local(7, 1)
+        self.engine._tick_post_run()
+        third = self.engine.ctx["dir"]
+        ref = json.loads((third / "inherited_dark.json").read_text())
+        self.assertTrue(ref["fallback"])
+        self.assertEqual(ref["source_run"], first.name)
+        self.assertEqual(ref["previous_day"], second.name)
+        np.testing.assert_array_equal(self.engine.darks[50000], expected)
+        self.engine._c_interrupt()
+        self.engine._shutdown()
+        self.engine = Engine()
+        self.engine._c_connect(SIM_ID)
+        self.engine._c_resume(third)
+        np.testing.assert_array_equal(self.engine.darks[50000], expected)
+        self.clock.return_value = local(7, 7)
+        self.engine._begin_recording()
+        self.engine._record_slot()
+        self.engine._c_interrupt()
+        replay = runview.load_run(third)
+        self.assertIn("last good open-port night background", replay["dark_source"])
+        _, rate, counts = replay["spectra"][0]
+        np.testing.assert_allclose(rate, (counts - expected) / 0.05, rtol=1e-6)
+
+    def test_new_night_replaces_previous_reference(self):
+        self.start_run(run_days=3)
+        for day in (5, 6):
+            source = self.engine.ctx["dir"]
+            self.stop = local(day, 17)
+            self.end_day()
+            self.clock.return_value = local(day + 1, 0)
+            self.engine._tick_post_run()
+            self.clock.return_value = local(day + 1, 0, 10)
+            self.engine._tick_post_run()
+            ref = json.loads((self.engine.ctx["dir"] / "inherited_dark.json").read_text())
+            self.assertEqual(ref["source_run"], source.name)
+            self.assertFalse(ref["fallback"])
 
     def test_window_expires_advances_and_manual_dark_suppresses_probe(self):
         self.start_run()
@@ -412,7 +471,7 @@ class TestDailyRuns(unittest.TestCase):
         self.assertEqual(self.engine.ctx["t_start"], local(8, 7))
         self.assertEqual(len(list(self.folder.glob("*day_*"))), 2)
 
-    def test_covered_dark_does_not_carry_across_missed_days(self):
+    def test_covered_dark_carries_across_missed_days(self):
         self.start_run(run_days=4, auto_background=False)
         self.end_day()
         self.engine._c_post_dark()
@@ -423,8 +482,8 @@ class TestDailyRuns(unittest.TestCase):
         while self.engine.state == "ROLLOVER":
             self.engine._advance_day()
         self.assertEqual(self.engine.ctx["plan"].day_index, 4)
-        self.assertEqual(self.engine.darks, {})
-        self.assertFalse((self.engine.ctx["dir"] / "inherited_dark.json").exists())
+        self.assertIn(8000, self.engine.darks)
+        self.assertTrue(json.loads((self.engine.ctx["dir"] / "inherited_dark.json").read_text())["fallback"])
 
     def test_slow_report_allows_next_day_slots_and_drains_before_close(self):
         first = self.start_run()
