@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 (2026-12-22)
+
+- Start immediately by default. Choose a scheduled start or clear **Reuse previous backgrounds** to collect fresh pre-run darks.
+- Match archived backgrounds by detector, settings, wavelength axis and exact integration time. Daily runs can reuse midnight spectra or fall back to the last compatible reference. Outdoor light can contribute to open-port backgrounds.
+- Preserve raw counts alongside corrected counts in HDF5 and live exports. Unmatched exposures remain raw. Allow extra disk space, especially when saving every frame.
+- Track repeat saves by instrument with progress, remaining time and estimated finish. Additional supported units can use live preview tabs. Scheduled paired recording still uses one Maya2000 Pro and one USB650.
+- Improve the combined spectrum display.
+
 ## 0.6.0
 
 - Record a Maya2000 Pro and USB650 concurrently with separate background recorders, exposure settings, and fiber metadata.

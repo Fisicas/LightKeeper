@@ -111,7 +111,7 @@ Single and repeated saves retain the selected display processing in the main DPT
 
 ## Quick start
 
-On a 64-bit Intel or AMD PC running Windows 10 or 11, download `LightKeeper-0.6.0-Windows-x64-Setup.exe` and double-click it.
+On a 64-bit Intel or AMD PC running Windows 10 or 11, download `LightKeeper-0.7.0-Windows-x64-Setup.exe` and double-click it.
 Setup includes the private Python runtime and USB drivers for the Maya2000 Pro and USB650.
 [Latest GitHub release](https://github.com/Fisicas/LightKeeper/releases/latest)
 See [Windows setup](docs/windows.md) or the [Ubuntu setup and USB instructions](docs/linux.md).
