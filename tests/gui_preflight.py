@@ -1,4 +1,4 @@
-"""GUI check (0.3.8): the run's exposure is its own (Fixed 500 ms by default, not the live view's 100 ms) and the
+"""GUI check (0.3.8): the run's exposure is its own (Fixed 50 ms by default, not the live view's 100 ms) and the
 pre-flight checklist at Start. Off-screen, simulator only, temporary LIGHTKEEPER_HOME; no run is started. Run:
    set QT_QPA_PLATFORM=offscreen & python -X utf8 tests\\gui_preflight.py"""
 import os
@@ -38,7 +38,9 @@ w.engine.send("connect", SIM_ID, True, True); pump(5, lambda: w.state == "IDLE")
 w.exp_mode.setCurrentIndex(1); w.int_spin.setValue(100); w._toggle_preview(); pump(1)
 w.lat.setValue(38.89); w.lon.setValue(-77.04); pump(0.3)
 p = w._plan()
-check("the default back-off at 500 ms warns what its 51 times cost", any(lv == "warn" and t.startswith("Back off makes 50 integration")
+check("new runs use fixed 50 ms and 10 ms backoff to 10 ms", (p.auto_exposure, p.int_ms, p.backoff_step_ms, p.backoff_min_ms) == (False, 50, 10, 10))
+w.run_int.setValue(500); p = w._plan()
+check("the selected back-off at 500 ms warns what its 51 times cost", any(lv == "warn" and t.startswith("Back off makes 50 integration")
       for lv, t in w._preflight(p, estimates(p, 2068, int(w.info.get("min_int_us_used", 8000)), int(w.info.get("max_int_us", 6e7))))))
 w.run_int.setValue(50); pump(0.2); p = w._plan()
 check("at 50 ms it steps 50, 40, 30, 20, 10 with no warning", not any(t.startswith("Back off makes") for _, t in w._preflight(
@@ -47,7 +49,7 @@ check("reuse warns about unmatched exposures", any("Unmatched exposures stay raw
       p, estimates(p, 2068, int(w.info.get("min_int_us_used", 8000)), int(w.info.get("max_int_us", 6e7))))))
 w.cb_reuse.setChecked(False)
 w.run_int.setValue(500); w.backoff_step.setValue(0); pump(0.2); p = w._plan()     # the rest: plain fixed exposure
-check("a run defaults to Fixed 500 ms, whatever the live view uses", (p.auto_exposure, p.int_ms) == (False, 500.0), f"live view at {w.latest_int}")
+check("a run can use Fixed 500 ms, whatever the live view uses", (p.auto_exposure, p.int_ms) == (False, 500.0), f"live view at {w.latest_int}")
 check("the automatic range is greyed out under Fixed", not w.auto_range_row.isEnabled())
 dev = lambda: (int(w.info.get("min_int_us_used", 8000)), int(w.info.get("max_int_us", 6e7)))  # noqa: E731
 e = estimates(p, 2068, *dev())

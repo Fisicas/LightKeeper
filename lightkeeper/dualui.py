@@ -241,7 +241,7 @@ class DualWindow(Q.QMainWindow):
         self.archive_controls.hide()
         layout.addWidget(self.archive_controls)
 
-        controls = Q.QHBoxLayout()
+        controls = ui.WrappingRow()
         self.canvas = ui.Canvas()
         self.axis = self.canvas.ax[0]
         self.axis.set_xlabel("Wavelength (nm)")
@@ -319,7 +319,8 @@ class DualWindow(Q.QMainWindow):
         self.overlay_cursor_info = Q.QLabel()
         self.overlay_cursor_info.setObjectName("secondary")
         self.overlay_cursor_info.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Fixed)
-        self.overlay_cursor_info.setFixedHeight(self.overlay_cursor_info.fontMetrics().height() + 4)
+        self.overlay_cursor_info.setWordWrap(True)
+        self.overlay_cursor_info.setMinimumHeight(self.overlay_cursor_info.fontMetrics().height() + 4)
         layout.addWidget(self.overlay_cursor_info)
         self.lines = {}
         self.gap_segments = {}
@@ -333,6 +334,7 @@ class DualWindow(Q.QMainWindow):
                                              transform=self.axis.transAxes, ha="center", color=theme.TEXT2)
         self.overlay_cursor = ui.WavelengthCursor(self.canvas, self.overlay_tb, lambda: [self.axis],
                                                   lambda: self._overlay_cursor_axis, self._overlay_cursor_text)
+        self.overlay_cursor.bind_menu(self.overlay_cursor_info, menu)
         self.overlay_cursor_toggle.toggled.connect(self.overlay_cursor.enable)
         self.canvas.mpl_connect("motion_notify_event", self._overlay_pointer)
         self.canvas.mpl_connect("figure_leave_event", lambda _ev: self._overlay_pointer(None))
@@ -816,6 +818,8 @@ class DualWindow(Q.QMainWindow):
             self.canvas.draw_idle()
 
     def _overlay_click(self, ev):
+        if ev.inaxes is self.axis and self.overlay_tb.mode and not ev.dblclick:
+            self._overlay_manual()
         if ev.inaxes is self.axis and ev.dblclick:
             if self.overlay_auto.isChecked():
                 self._overlay_fit_xy()

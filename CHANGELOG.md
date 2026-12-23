@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1 (2026-12-23)
+
+- Use fixed 50 ms integration with 10 ms saturation backoff steps down to 10 ms for fresh run setups. Restored settings are preserved.
+- Use Repeat Save on either or both instrument tabs during a run. It samples individual scans already sent to the display and pauses during bursts and dark collection. Keep the display open for repeat saves.
+- Enforce the minimum interval using scan timestamps. Actual spacing can be longer. Each export includes raw counts and corrected counts when a matching background is available.
+- Check free space before each export, including estimated recording needs and pending series on the volume. Show persistent failures per instrument and log final counts.
+- Keep the plots in place while panning past a cursor. Right-click a cursor label or readout to clear cursors on that display only. Move spectrum details below the toolbar and wrap controls on narrow screens.
+
 ## 0.7.0 (2026-12-22)
 
 - Start immediately by default. Choose a scheduled start or clear **Reuse previous backgrounds** to collect fresh pre-run darks.

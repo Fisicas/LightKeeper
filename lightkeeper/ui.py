@@ -11,6 +11,7 @@ crashing, never stops a run. Live view and calibration still use the window's ow
 from __future__ import annotations
 
 import datetime as dt
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -33,7 +34,7 @@ from PySide6 import QtCore, QtGui, QtWidgets as Q  # noqa: E402
 from . import APP_NAME, VERSION  # noqa: E402
 from .calibration import LAMPS, fit_calibration, reference_lines, save_calibration  # noqa: E402
 from .devices import SIM_ID, list_devices, shutdown_sdk  # noqa: E402
-from . import clock  # noqa: E402
+from . import clock, repeat  # noqa: E402
 from .engine import SAT_LEVEL, Engine  # noqa: E402
 from .icons import ICON_SVG, icon  # noqa: E402,F401
 from .link import RecorderLink  # noqa: E402
@@ -69,6 +70,42 @@ def style_ax(ax):
     ax.tick_params(colors=TEXT2, labelsize=8)
     ax.xaxis.label.set_color(TEXT2); ax.yaxis.label.set_color(TEXT2)
     ax.grid(True, color=theme.GRID, lw=0.6)
+
+
+class WrappingRow(Q.QHBoxLayout):
+    """Keep the normal single row when it fits. Wrap whole controls on narrow displays."""
+
+    def minimumSize(self):
+        return QtCore.QSize(max((self.itemAt(i).minimumSize().width() for i in range(self.count())), default=0),
+                            super().minimumSize().height())
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._wrap(width)
+
+    def setGeometry(self, rect):
+        if rect.width() >= super().sizeHint().width():
+            super().setGeometry(rect)
+        else:
+            self._wrap(rect.width(), rect.topLeft())
+
+    def _wrap(self, width, origin=None):
+        x = y = height = 0
+        for i in range(self.count()):
+            item = self.itemAt(i)
+            if item.isEmpty():
+                continue
+            size = item.sizeHint().expandedTo(item.minimumSize())
+            if x and x + size.width() > width:
+                y += height + 4
+                x = height = 0
+            if origin is not None:
+                item.setGeometry(QtCore.QRect(origin + QtCore.QPoint(x, y), size))
+            x += size.width() + max(0, self.spacing())
+            height = max(height, size.height())
+        return y + height
 
 
 class Canvas(FigureCanvasQTAgg):
@@ -148,6 +185,7 @@ class WavelengthCursor:
     def __init__(self, canvas, toolbar, axes, xs, on_move, with_time=False):
         self.canvas, self.toolbar, self.axes, self.xs, self.on_move, self.with_time = canvas, toolbar, axes, xs, on_move, with_time
         self.on = False; self.x = None; self.y = None; self.drag = False; self.lines = []
+        self.annotation = None
         self.hint = ""             # 0.4.2: why the last click did not place the cursor (pan/zoom on), shown by on_move
         canvas.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         for name, fn in (("button_press_event", self._press), ("motion_notify_event", self._motion),
@@ -165,6 +203,23 @@ class WavelengthCursor:
             (self.toolbar.pan if "pan" in m else self.toolbar.zoom)()
         self.sync(); self.canvas.draw_idle(); self.on_move()
 
+    def clear(self):
+        self.drag = False
+        self.x = self.y = None
+        self.hint = ""
+        self.sync()
+        self.on_move()
+        self.canvas.draw_idle()
+
+    def bind_menu(self, readout, display):
+        self.menu = Q.QMenu(readout)
+        self.menu.addAction("Delete this cursor", self.clear)
+        self.menu.addAction("Clear all cursors on this display", self.clear)
+        readout.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        readout.customContextMenuRequested.connect(
+            lambda pos: self.menu.popup(readout.mapToGlobal(pos)) if self.on and self.x is not None else None)
+        display.addAction("Clear all cursors on this display", self.clear)
+
     def sync(self):
         """Draw the lines for the current state. Plots that were cleared have lost theirs, so they are made afresh."""
         for ln in self.lines:
@@ -173,6 +228,7 @@ class WavelengthCursor:
             except (ValueError, NotImplementedError, AttributeError):
                 pass
         self.lines = []
+        self.annotation = None
         if not self.on or self.x is None:
             return
         for k, a in enumerate(self.axes()):
@@ -182,8 +238,13 @@ class WavelengthCursor:
             if k == 0:             # 0.4.2: the wavelength on the plot itself, at the top of the line
                 self.lines.append(a.annotate(f"{self.x:.2f} nm", xy=(self.x, 1.0), xycoords=("data", "axes fraction"),
                                              xytext=(4, -4), textcoords="offset points", ha="left", va="top", fontsize=8,
-                                             color=TEXT, gid="cursor", zorder=6, annotation_clip=False,
+                                             color=TEXT, gid="cursor", zorder=6, annotation_clip=True,
                                              bbox=dict(boxstyle="round,pad=0.2", fc=SURFACE, ec=LINE, lw=0.6, alpha=0.9)))
+
+                self.annotation = self.lines[-1]
+        # Off-screen cursor text must never reserve space beside the plot.
+        for artist in self.lines:
+            artist.set_in_layout(False)
 
     def _snap(self, x):
         xs = self.xs()
@@ -196,6 +257,10 @@ class WavelengthCursor:
         self.sync(); self.canvas.draw_idle(); self.on_move()
 
     def _press(self, ev):
+        if (ev.button == 3 and self.annotation is not None and hasattr(self, "menu")
+                and self.annotation.contains(ev)[0]):
+            self.menu.popup(QtGui.QCursor.pos())
+            return
         if not self.on or ev.button != 1 or ev.dblclick or ev.xdata is None or ev.inaxes not in self.axes():
             return
         if self._tool_mode():      # the click belongs to pan/zoom: say so instead of doing nothing
@@ -378,6 +443,8 @@ class Window(Q.QMainWindow):
         self._dark_prompt_timer.timeout.connect(self._show_dark_prompt)
         self._edge_layout = None
         self._repeat_save = None
+        self._repeat_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spectrum-export")
+        self._recording_scan = None
         self._setup_scrolled = 0.0
         self._setup_before_full = None
         self._full_from_maximized = False
@@ -424,6 +491,10 @@ class Window(Q.QMainWindow):
         line.addWidget(self.repeat_device)
         line.addWidget(self.repeat_bar, 1)
         line.addWidget(self.repeat_detail)
+        self.repeat_dismiss = Q.QPushButton("Dismiss")
+        self.repeat_dismiss.clicked.connect(self.repeat_panel.hide)
+        self.repeat_dismiss.hide()
+        line.addWidget(self.repeat_dismiss)
         self.repeat_panel.hide()
         if self.workspace is None:
             v.addWidget(self.repeat_panel)
@@ -648,7 +719,7 @@ class Window(Q.QMainWindow):
         self.btn_fullscreen.setObjectName("flat"); self.btn_fullscreen.setToolTip("F11")
         self.btn_fullscreen.clicked.connect(self._toggle_full); top.addWidget(self.btn_fullscreen)
         # metrics
-        self.metric_row = row = Q.QHBoxLayout()
+        self.metric_row = row = WrappingRow()
         row.setSpacing(28); outer.addLayout(row); self.m = {}; self.metric_groups = {}
         for key, lab in [("slots", "Slots recorded"), ("int", "Integration, ms"), ("n", "Scans per slot"), ("peak", "Peak counts"),
                          ("sat", "Saturated slots"), ("bursts", "Bursts"), ("darks", "Darks taken"), ("size", "Data written, MB"),
@@ -853,7 +924,7 @@ class Window(Q.QMainWindow):
         self.run_exp = Combo(); self.run_exp.addItems(["Fixed", "Automatic"])
         self.run_exp.setToolTip("Fixed: every slot at this integration time (default). Automatic: the time moves along the "
                                 "ladder between the limits below to keep the signal in range.")
-        self.run_int = dspin(1, 60000, 500, 1, 10, "ms")
+        self.run_int = dspin(1, 60000, 50, 1, 10, "ms")
         self.run_int.setToolTip("Fixed integration time, or the starting time under automatic exposure")
         f.addRow("Exposure", hbox(self.run_exp, self.run_int, stretch_first=False))
         self.min_spin = dspin(1, 60000, 500, 1, 1, "ms"); self.max_spin = dspin(1, 60000, 3000, 0, 100, "ms")
@@ -1313,7 +1384,7 @@ class Window(Q.QMainWindow):
         w = Q.QWidget(); v = Q.QVBoxLayout(w); v.setContentsMargins(0, 6, 0, 0); v.setSpacing(4)
         self.c_spec = Canvas(3, 1, [2.0, 0.06, 1.0], sharex=True)
         self.ax_strip = self.c_spec.ax.pop(1)
-        r = Q.QHBoxLayout(); r.setSpacing(8)
+        r = WrappingRow(); r.setSpacing(8)
         self.spec_tb = plot_toolbar(self.c_spec, self); r.addWidget(self.spec_tb)
         sep = Q.QFrame(); sep.setFrameShape(Q.QFrame.Shape.VLine); sep.setStyleSheet(f"color: {LINE};"); r.addWidget(sep)
         self.cb_auto = Q.QCheckBox("Auto-scale"); self.cb_auto.setChecked(True)
@@ -1362,19 +1433,25 @@ class Window(Q.QMainWindow):
         r.addWidget(self.cb_spec_cur)
         # 0.4.2: the cursor and pointer readout gets its own line under the toolbar (long text must not widen the window)
         self.spec_cur_info = Q.QLabel(""); self.spec_cur_info.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Fixed)
-        self.spec_cur_info.setFixedHeight(self.spec_cur_info.fontMetrics().height() + 4)
+        self.spec_cur_info.setWordWrap(True)
+        self.spec_cur_info.setMinimumHeight(self.spec_cur_info.fontMetrics().height() + 4)
         for c in (self.cb_auto, self.cb_dark, self.cb_rate, self.cb_log, self.cb_mask, self.cb_cal):
             c.toggled.connect(lambda *_: self._draw_live(force=True))
         self.live_info = Q.QLabel()
         self.live_info_compact = Q.QLabel()
         for label in (self.live_info, self.live_info_compact):
             label.setObjectName("secondary")
-            label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
-            # Spectrum metadata may be longer than the room left after the controls.
+            label.setAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+            label.setWordWrap(True)
+            label.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             label.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Preferred)
-            r.addWidget(label, 1)
+        r.addStretch(1)
         self.live_info_compact.hide()
-        v.addLayout(r); v.addWidget(self.spec_cur_info); v.addWidget(self.c_spec, 1)
+        v.addLayout(r)
+        v.addWidget(self.live_info)
+        v.addWidget(self.live_info_compact)
+        v.addWidget(self.spec_cur_info)
+        v.addWidget(self.c_spec, 1)
         tr = Q.QHBoxLayout(); tr.setContentsMargins(8, 0, 8, 2); tr.setSpacing(8)
         self.scrub_first = Q.QLabel(""); self.scrub_first.setObjectName("secondary"); tr.addWidget(self.scrub_first)
         self.scrub = JumpSlider(QtCore.Qt.Orientation.Horizontal); self.scrub.setEnabled(False)
@@ -1386,6 +1463,8 @@ class Window(Q.QMainWindow):
         self._scrub_timer.timeout.connect(self._draw_recent)
         self.spec_cursor = WavelengthCursor(self.c_spec, self.spec_tb, lambda: list(self.c_spec.ax) + [self.ax_strip], self._cursor_pixels,
                                             self._spec_cursor_text)
+        self.spec_cursor.bind_menu(self.spec_cur_info, dm)
+        self._navigating = False
         self.cb_spec_cur.toggled.connect(self.spec_cursor.enable)
         self._hover_i = None; self._live_shown = None; self._recent_full = None; self._full_hold = False
         self.c_spec.mpl_connect("motion_notify_event", self._spec_hover)
@@ -1418,15 +1497,27 @@ class Window(Q.QMainWindow):
         self.c_spec.ax[0].set_xlim(xl)
 
     def _tab_waterfall(self):
-        w = Q.QWidget(); v = Q.QVBoxLayout(w); v.setContentsMargins(0, 6, 0, 0); r = Q.QHBoxLayout()
+        w = Q.QWidget(); v = Q.QVBoxLayout(w); v.setContentsMargins(0, 6, 0, 0); r = WrappingRow()
         self.wf_mode = Q.QComboBox(); self.wf_mode.addItems(["Spectral shape, normalised at 780–820 nm", "Log₁₀ counts/s", "Ratio to the first slot", "Raw counts, as recorded"])
         self.wf_mode.currentIndexChanged.connect(lambda *_: self._draw_waterfall())
         self.c_wf = Canvas(1, 1); self.wf_tb = plot_toolbar(self.c_wf, self); r.addWidget(self.wf_tb); r.addSpacing(8)
         lab = Q.QLabel("Show"); lab.setObjectName("secondary"); r.addWidget(lab); r.addWidget(self.wf_mode); r.addSpacing(8)
         self.cb_wf_cur = Q.QCheckBox("Cursor"); self.cb_wf_cur.setToolTip("Click or drag on the plot to read the wavelength, time and value. Arrow keys move one pixel, Shift+arrow ten.")
-        r.addWidget(self.cb_wf_cur); self.wf_cur_info = Q.QLabel(""); r.addWidget(self.wf_cur_info); r.addStretch(1); v.addLayout(r)
+        r.addWidget(self.cb_wf_cur)
+        wf_display = Q.QToolButton()
+        wf_display.setText("Display")
+        wf_display.setPopupMode(Q.QToolButton.ToolButtonPopupMode.InstantPopup)
+        wf_menu = Q.QMenu(wf_display)
+        wf_display.setMenu(wf_menu)
+        r.addWidget(wf_display)
+        r.addStretch(1)
+        v.addLayout(r)
+        self.wf_cur_info = Q.QLabel("")
+        self.wf_cur_info.setWordWrap(True)
+        v.addWidget(self.wf_cur_info)
         self.wf_cursor = WavelengthCursor(self.c_wf, self.wf_tb, lambda: list(self.c_wf.ax), lambda: None if self._wf_shown is None else self._wf_shown[0],
                                           self._wf_cursor_text, with_time=True)
+        self.wf_cursor.bind_menu(self.wf_cur_info, wf_menu)
         self.cb_wf_cur.toggled.connect(self.wf_cursor.enable)
         v.addWidget(self.c_wf, 1); self.wf_cbar = None
         self.c_wf.ax[0].set_title("Recorded spectra over time")
@@ -1440,7 +1531,7 @@ class Window(Q.QMainWindow):
     def _tab_timeseries(self):
         w = Q.QWidget(); v = Q.QVBoxLayout(w); v.setContentsMargins(0, 6, 0, 0)
         self.c_ts = Canvas(1, 1)
-        r = Q.QHBoxLayout(); r.addWidget(plot_toolbar(self.c_ts, self)); r.addSpacing(12); r.addWidget(Q.QLabel("Show:"))
+        r = WrappingRow(); r.addWidget(plot_toolbar(self.c_ts, self)); r.addSpacing(12); r.addWidget(Q.QLabel("Show:"))
         saved = self.settings.value("ts_shown", None)
         saved = [saved] if isinstance(saved, str) else (list(saved) if saved else self.TS_DEFAULTS)
         if not self.settings.value("ts_defaults_044", False, type=bool):
@@ -1602,9 +1693,9 @@ class Window(Q.QMainWindow):
         self.btn_run_dark.setVisible(self.link is not None and (
             s == "POST_RUN" or (s in ("STANDBY", "RECORDING", "BURST") and self._supports_dark_pause())))
         self.btn_run_dark.setText("Background options…" if s == "POST_RUN" else "Take covered dark…")
-        if s != "PREVIEW" and self._repeat_save is not None:
-            self._stop_repeat_save("Live preview stopped")
-        self.btn_repeat_spec.setEnabled(s == "PREVIEW" and self.link is None)
+        if prev != s:
+            self._recording_scan = None
+        self._repeat_state_changed()
         self.a_open_run.setEnabled(self.run_dir is not None)
         self.a_late_dark.setEnabled(s in ("IDLE", "PREVIEW", "STANDBY", "RECORDING", "BURST", "POST_RUN")
                                     and self._expect_attach is None and (self.link is None or self._supports_dark_pause()))
@@ -1680,17 +1771,68 @@ class Window(Q.QMainWindow):
             name = name[11:]
         return f"{t:%Y-%m-%d_%H-%M-%S}_{name}" if name else f"{t:%Y-%m-%d_%H-%M-%S}"
 
+    def _can_repeat(self):
+        return ((self.state == "PREVIEW" and self.link is None) or
+                (self.state == "RECORDING" and self.link is not None and self.run_plan is not None))
+
+    def _repeat_state_changed(self):
+        series = self._repeat_save
+        if series is not None:
+            if (series["link"] is not self.link or series["run"] != self.run_dir
+                    or (self.link is None and self.state != "PREVIEW")):
+                self._stop_repeat_save("Source changed")
+            elif self.link is not None and self.state in ("BURST", "AWAIT_COVER", "DARK", "AWAIT_UNCOVER"):
+                if not series["paused"]:
+                    series["paused"] = time.monotonic()
+                    if not series["pending"]:
+                        self._repeat_timer.stop()
+                self._repeat_progress()
+            elif not self._can_repeat():
+                self._stop_repeat_save("Recording ended")
+            elif series["paused"]:
+                series["paused"] = None
+                series["started"] = time.monotonic()
+                series["last_save"] = None
+                series["durations"].clear()
+                self._repeat_progress()
+                if not series["pending"]:
+                    delay = max(0, series.get("due", 0) - time.monotonic())
+                    self._repeat_timer.start(int(np.ceil(delay * 1000)))
+        self.btn_repeat_spec.setEnabled(self._can_repeat() or self._repeat_save is not None)
+
     def _toggle_repeat_save(self):
         if self._repeat_save is not None:
             self._stop_repeat_save("Stopped")
             return
-        if self.state != "PREVIEW" or self.latest is None:
-            self.statusBar().showMessage("Start live view before saving a series.", 8000)
+        if not self._can_repeat() or self.latest is None:
+            self.statusBar().showMessage("Wait for a live scan before saving a series.", 8000)
             return
         dialog = Q.QDialog(self)
         dialog.setWindowTitle("Repeat save")
+        source = self.link, self.run_dir
         layout = Q.QFormLayout(dialog)
-        folder = Q.QLineEdit(str(self._spectrum_folder()))
+        folder = Q.QLineEdit()
+        folder.setPlaceholderText("Checking previous folder...")
+        lookup = self._repeat_writer.submit(
+            repeat.saved_folder, self.settings.value("spectra_dir_location", "", type=str),
+            self.settings.value("spectra_dir", "", type=str))
+        poll = QtCore.QTimer(dialog)
+
+        def populate_folder():
+            if not lookup.done():
+                return
+            poll.stop()
+            if folder.isModified() or folder.text():
+                return
+            try:
+                previous = lookup.result()
+            except OSError:
+                previous = None
+            folder.setText(str(previous or QtCore.QStandardPaths.writableLocation(
+                QtCore.QStandardPaths.StandardLocation.DocumentsLocation)))
+
+        poll.timeout.connect(populate_folder)
+        poll.start(50)
         browse = Q.QPushButton("Browse…")
 
         def choose_folder():
@@ -1702,20 +1844,55 @@ class Window(Q.QMainWindow):
         layout.addRow("Save in", hbox(folder, browse))
         count = IntSpin(); count.setRange(2, 10000); count.setValue(10)
         interval = dspin(0.1, 3600, 1, 1, 0.1, " s")
-        interval.setToolTip("Minimum time between saves. Each file uses a fresh scan; a slow exposure can extend the interval.")
+        interval.setToolTip("Minimum time between scan timestamps. Exposure and file writing can extend the interval.")
         layout.addRow("Scans", count)
         layout.addRow("Interval", interval)
+        if self.link is not None:
+            interval.setMinimum(0.2)
+            layout.addRow(Q.QLabel("Individual live scans (up to 5/s). Pauses during bursts and darks.\n"
+                                   "Keep this window open. Closing it ends repeat saves only."))
         buttons = Q.QDialogButtonBox(Q.QDialogButtonBox.StandardButton.Ok | Q.QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(Q.QDialogButtonBox.StandardButton.Ok).setText("Start")
+        start = buttons.button(Q.QDialogButtonBox.StandardButton.Ok)
+        start.setText("Start")
+        start.setEnabled(False)
+        folder.textChanged.connect(lambda text: start.setEnabled(bool(text.strip())))
         buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject)
         layout.addRow(buttons)
-        if dialog.exec() and folder.text().strip() and self.state == "PREVIEW" and self.latest is not None:
+        accepted = dialog.exec()
+        poll.stop()
+        dialog.deleteLater()
+        if accepted and folder.text().strip() and self._can_repeat() and source == (self.link, self.run_dir) and self.latest is not None:
             self._start_repeat_save(Path(folder.text().strip()), count.value(), interval.value())
 
+    def _repeat_budget(self):
+        # Read Qt state only here. Disk queries and plan calculations belong to the worker.
+        pages = ([*self.workspace.windows.values(), *self.workspace.extra_previews.values()]
+                 if self.workspace is not None else [self])
+        recordings, exports = [], []
+        for page in pages:
+            pixels = len(page.wl_dev) if page.wl_dev is not None else 0
+            if page.run_plan and page.run_times and page.run_dir:
+                recordings.append(repeat.Recording(
+                    Path(page.run_dir), json.dumps(page.run_plan), *page.run_times, pixels,
+                    int(page.info.get("min_int_us_used", 1)), int(page.info.get("max_int_us", 60000000))))
+            series = page._repeat_save
+            if series:
+                exports.append((series["volume"], (series["count"] - series["saved"]) * repeat.export_bytes(pixels)))
+        return recordings, exports
+
     def _start_repeat_save(self, folder, count, seconds):
+        if self._repeat_save is not None:
+            return
         self._repeat_save = dict(folder=folder, count=count, interval_ms=round(seconds * 1000),
                                  saved=0, last=None, id=time.strftime("%Y%m%d_%H%M%S") + f"_{time.time_ns() % 10**9:09d}")
-        self._repeat_save.update(started=time.monotonic(), last_save=None)
+        self._repeat_save.update(started=time.monotonic(), last_save=None, pending=None, paused=None,
+                                 durations=[], link=self.link, run=self.run_dir, stopping=None)
+        series = self._repeat_save
+        series["writer"] = repeat.SeriesWriter(folder, self.info.get("serial"), series["id"], count)
+        series["volume"] = None
+        self.repeat_dismiss.hide()
+        self.repeat_detail.setToolTip("")
+        self.repeat_detail.setStyleSheet("")
         self.repeat_device.setText(f"{self.info.get('model', '')}  {self.info.get('serial', '')}")
         self.repeat_bar.setRange(0, count)
         self.repeat_panel.show()
@@ -1729,54 +1906,108 @@ class Window(Q.QMainWindow):
         if s is None:
             return
         n, total = s["saved"], s["count"]
+        self.repeat_bar.setValue(n)
+        self.repeat_bar.setFormat(f"{n} / {total}   ·   {100*n//total}%")
+        if s["stopping"]:
+            self.repeat_detail.setText("Finishing current file…")
+            return
+        if s["paused"]:
+            self.repeat_detail.setText("Paused — scheduled burst" if self.state == "BURST" else "Paused — dark collection")
+            return
         interval = max(s["interval_ms"] / 1000, (self.latest_int or 0) / 1e6)
-        if n > 1:
-            interval = max(interval, (s["last_save"] - s["first_save"]) / (n - 1))
+        if s["durations"]:
+            interval = max(interval, sum(s["durations"]) / len(s["durations"]))
         elapsed = time.monotonic() - (s["last_save"] or s["started"])
         seconds = max(1, int(np.ceil((total - n) * interval - min(elapsed, interval))))
         minutes, sec = divmod(seconds, 60)
         finish = dt.datetime.now() + dt.timedelta(seconds=seconds)
-        self.repeat_bar.setValue(n)
-        self.repeat_bar.setFormat(f"{n} / {total}   ·   {100*n//total}%")
         self.repeat_detail.setText("Waiting for next scan" if elapsed > interval + 1 else
                                    f"Collecting · ~{minutes//60:d}:{minutes%60:02d}:{sec:02d} left · finish ~{finish:%H:%M:%S}")
 
-    def _stop_repeat_save(self, reason):
+    def _stop_repeat_save(self, reason, *, failed=False):
+        if self._repeat_save is None:
+            return
+        if self._repeat_save["pending"]:
+            self._repeat_save["stopping"] = reason
+            self._repeat_progress()
+            return
         self.repeat_clock.stop()
-        self.repeat_panel.hide()
         series, self._repeat_save = self._repeat_save, None
+        self._repeat_writer.submit(series["writer"].finish, reason)
+        if failed:
+            self.repeat_detail.setStyleSheet(f"color: {RED}")
+            self.repeat_detail.setText("Repeat save failed - low disk space" if "Low disk space" in reason
+                                       else "Repeat save failed - see log")
+            self.repeat_detail.setToolTip(reason)
+            self.repeat_dismiss.show()
+            self.log_box.appendPlainText(reason)
+        else:
+            self.repeat_panel.hide()
         self._repeat_timer.stop()
         self.btn_repeat_spec.setText("Repeat save…")
+        self.btn_repeat_spec.setEnabled(self._can_repeat())
         self.statusBar().showMessage(f"{reason}. Saved {series['saved']} of {series['count']} spectra.", 10000)
 
     def _save_next_spectrum(self):
         series = self._repeat_save
         if series is None:
             return
-        if self.state != "PREVIEW" or self.latest is None:
-            self._stop_repeat_save("Live preview stopped")
+        if series["pending"]:
+            future = series["pending"]
+            if not future.done():
+                self._repeat_timer.start(25)
+                return
+            series["pending"] = None
+            try:
+                location, series["volume"] = future.result()
+            except Exception as exc:
+                self._stop_repeat_save(f"Repeat save failed: {exc}", failed=True)
+                return
+            if location:
+                self._store_location("spectra_dir", location)
+            self._repeat_saved(series, series["submitted"])
             return
-        scan = self.latest_t
-        if scan is None or scan == series["last"]:
+        if series["paused"]:
+            return
+        if series["run"] != self.run_dir or series["link"] is not self.link or not self._can_repeat():
+            self._stop_repeat_save("Source unavailable")
+            return
+        scan = self.latest_t if self.link is None else self._recording_scan
+        if scan is None or scan == series["last"] or self.latest is None or scan != self.latest_t:
             self._repeat_timer.start(75)
             return
+        if series["last"] is not None:
+            delta = int(scan) - int(series["last"])
+            if delta < 0:
+                self._stop_repeat_save("Scan clock moved backwards. Restart Repeat Save.", failed=True)
+                return
+            if delta < series["interval_ms"] * 1_000_000:
+                self._repeat_timer.start(75)
+                return
         snapshot = self._spectrum_snapshot()
+        snapshot["scan_time_ns"] = int(scan)
         stem = self._spectrum_stem(snapshot["time"])
         path = series["folder"] / f"{stem}_series_{series['id']}_{series['saved'] + 1:04d}.dpt"
-        if not self._write_spectrum(path, snapshot, series):
-            if self._repeat_save is not None:
-                self._stop_repeat_save("Repeat save failed")
-            return
-        if not series["saved"]:
-            self._remember_location("spectra_dir", str(series["folder"]))
+        # One immutable scan at a time. No instrument commands or unbounded backlog.
+        series["submitted"] = scan
+        fields = {k: series[k] for k in ("id", "count", "saved", "interval_ms")}
+        series["pending"] = self._repeat_writer.submit(
+            series["writer"].save, self._write_files, path, snapshot, fields, *self._repeat_budget())
+        self._repeat_timer.start(25)
+
+    def _repeat_saved(self, series, scan):
         series["last"] = scan
         series["saved"] += 1
-        series["last_save"] = time.monotonic()
-        series.setdefault("first_save", series["last_save"])
+        now = time.monotonic()
+        if series["last_save"] is not None:
+            series["durations"].append(now - series["last_save"])
+            series["durations"] = series["durations"][-10:]
+        series["last_save"] = now
+        series["due"] = now + series["interval_ms"] / 1000
         self._repeat_progress()
-        if series["saved"] >= series["count"]:
-            self._stop_repeat_save("Repeat save complete")
-        else:
+        if series["stopping"] or series["saved"] >= series["count"]:
+            self._stop_repeat_save(series["stopping"] or "Repeat save complete")
+        elif not series["paused"]:
             self._repeat_timer.start(series["interval_ms"])
 
     def _spectrum_snapshot(self):
@@ -1806,83 +2037,97 @@ class Window(Q.QMainWindow):
         rate = self.cb_rate.isChecked() and us > 0
         if rate:
             y = y * 1e6 / us
-        return dict(time=self._spectrum_time(), integration=us, raw=raw, dark=d if sub else None, matched_dark=d,
+        recording = self.link is not None and self.run_plan is not None
+        plan = RunPlan.from_dict(self.run_plan) if recording else self._plan()
+        return dict(time=self._spectrum_time(), integration=us, raw=raw.copy(), dark=d if sub else None, matched_dark=d,
                     dark_source=source if d is not None else None,
                     hot_cold_pixel_source=self.hot.get("source") if bridged and self.hot and self.hot.get("inherited") else None,
                     xy=np.column_stack((self._x(), y)), rate=rate, bridged=bridged, info=dict(self.info),
-                    axis=self.axis_label, plan=self._plan(), label=self.label_edit.text().strip())
+                    axis=self.axis_label, plan=plan, label=plan.label if recording else self.label_edit.text().strip(),
+                    recording_dir=self.run_dir if recording else None)
 
-    def _write_spectrum(self, path, snapshot, series=None):
+    @staticmethod
+    def _write_files(path, snapshot, series=None):
         """Save one full detector readout and the selected processing metadata."""
         t, us, plan = snapshot["time"], snapshot["integration"], snapshot["plan"]
         d, rate, bridged = snapshot["dark"], snapshot["rate"], snapshot["bridged"]
         sub = d is not None
         info, axis = snapshot["info"], snapshot["axis"]
         folder = path.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        original = path
+        suffix = 2
+        counts_dir = folder / "counts"
+        matched = snapshot["matched_dark"]
+        while (path.exists() or path.with_suffix(".json").exists()
+               or any((counts_dir / f"{path.stem}_{kind}.dpt").exists() for kind in ("raw", "corrected"))):
+            path = folder / f"{original.stem}_{suffix}{original.suffix}"
+            suffix += 1
+        meta = dict(app=f"{APP_NAME} {VERSION}", file=path.name, columns=["wavelength_nm", "counts_per_s" if rate else "counts"],
+                    scan_time_local=t.isoformat(), integration_ms=us / 1000, scans_averaged=1,
+                    device={key: info.get(key) for key in ("model", "serial", "kind", "electric_dark_correction",
+                                                           "nonlinearity_correction", "pixels")},
+                    wavelength_axis=axis, dark_subtracted=sub, counts_per_second=bool(rate),
+                    hot_cold_pixels_bridged=bridged, label=snapshot["label"], notes=plan.notes,
+                    geometry=plan.geometry, setup={k_: getattr(plan, k_) for k_ in SETUP_FIELDS},
+                    site=dict(lat=plan.site_lat, lon=plan.site_lon),
+                    raw_counts=[round(float(v), 2) for v in snapshot["raw"]],
+                    dark_counts=[round(float(v), 2) for v in d] if sub else None)
+        counts = {"raw": snapshot["raw"]}
+        if matched is not None:
+            counts["corrected"] = snapshot["raw"] - matched
+        meta["count_files"] = {k: f"counts/{path.stem}_{k}.dpt" for k in counts}
+        meta["background_matched"] = matched is not None
+        meta["matched_background_counts"] = matched.tolist() if matched is not None else None
+        for key in ("dark_source", "hot_cold_pixel_source"):
+            if snapshot.get(key):
+                meta[key] = snapshot[key]
+        if snapshot.get("recording_dir"):
+            meta["recording_dir"] = snapshot["recording_dir"]
+            meta["scan_source"] = "individual recorder preview scan"
+        if series:
+            meta["scan_time_ns"] = snapshot["scan_time_ns"]
+            meta["series"] = dict(id=series["id"], index=series["saved"] + 1, planned_scans=series["count"],
+                                  minimum_interval_s=series["interval_ms"] / 1000)
+        hdr = [f"{APP_NAME} {VERSION} spectrum", f"scan {t:%Y-%m-%d %H:%M:%S %Z}, {us / 1000:g} ms, 1 scan",
+               f"device {info.get('model', '')} {info.get('serial', '')}, electric dark "
+               f"{info.get('electric_dark_correction')}, nonlinearity {info.get('nonlinearity_correction')}",
+               f"{'dark-subtracted' if sub else 'raw (no dark subtracted)'}; {len(bridged)} hot/cold pixels bridged; "
+               f"wavelength axis: {axis}",
+               f"label: {meta['label']}; geometry: {plan.geometry}; notes: {plan.notes}",
+               f"details: {path.with_suffix('.json').name}",
+               f"columns: wavelength_nm, {'counts_per_s' if rate else 'counts'}"]
+        sidecar = path.with_suffix(".json")
+        created = []
         try:
-            folder.mkdir(parents=True, exist_ok=True)
-            original = path
-            suffix = 2
-            counts_dir = folder / "counts"
-            matched = snapshot["matched_dark"]
-            while (path.exists() or path.with_suffix(".json").exists()
-                   or any((counts_dir / f"{path.stem}_{kind}.dpt").exists() for kind in ("raw", "corrected"))):
-                path = folder / f"{original.stem}_{suffix}{original.suffix}"
-                suffix += 1
-            meta = dict(app=f"{APP_NAME} {VERSION}", file=path.name, columns=["wavelength_nm", "counts_per_s" if rate else "counts"],
-                        scan_time_local=t.isoformat(), integration_ms=us / 1000, scans_averaged=1,
-                        device={key: info.get(key) for key in ("model", "serial", "kind", "electric_dark_correction",
-                                                               "nonlinearity_correction", "pixels")},
-                        wavelength_axis=axis, dark_subtracted=sub, counts_per_second=bool(rate),
-                        hot_cold_pixels_bridged=bridged, label=snapshot["label"], notes=plan.notes,
-                        geometry=plan.geometry, setup={k_: getattr(plan, k_) for k_ in SETUP_FIELDS},
-                        site=dict(lat=plan.site_lat, lon=plan.site_lon),
-                        raw_counts=[round(float(v), 2) for v in snapshot["raw"]],
-                        dark_counts=[round(float(v), 2) for v in d] if sub else None)
-            counts = {"raw": snapshot["raw"]}
-            if matched is not None:
-                counts["corrected"] = snapshot["raw"] - matched
-            meta["count_files"] = {k: f"counts/{path.stem}_{k}.dpt" for k in counts}
-            meta["background_matched"] = matched is not None
-            meta["matched_background_counts"] = matched.tolist() if matched is not None else None
-            for key in ("dark_source", "hot_cold_pixel_source"):
-                if snapshot.get(key):
-                    meta[key] = snapshot[key]
-            if series:
-                meta["series"] = dict(id=series["id"], index=series["saved"] + 1, planned_scans=series["count"],
-                                      minimum_interval_s=series["interval_ms"] / 1000)
-            hdr = [f"{APP_NAME} {VERSION} spectrum", f"scan {t:%Y-%m-%d %H:%M:%S %Z}, {us / 1000:g} ms, 1 scan",
-                   f"device {info.get('model', '')} {info.get('serial', '')}, electric dark "
-                   f"{info.get('electric_dark_correction')}, nonlinearity {info.get('nonlinearity_correction')}",
-                   f"{'dark-subtracted' if sub else 'raw (no dark subtracted)'}; {len(bridged)} hot/cold pixels bridged; "
-                   f"wavelength axis: {axis}",
-                   f"label: {meta['label']}; geometry: {plan.geometry}; notes: {plan.notes}",
-                   f"details: {path.with_suffix('.json').name}",
-                   f"columns: wavelength_nm, {'counts_per_s' if rate else 'counts'}"]
-            sidecar = path.with_suffix(".json")
-            created = []
-            try:
-                with path.open("x", encoding="utf-8") as spectrum:
-                    created.append(path)
-                    with sidecar.open("x", encoding="utf-8") as details:
-                        created.append(sidecar)
-                        np.savetxt(spectrum, snapshot["xy"], delimiter=",", fmt=["%.4f", "%.4f"], header="\n".join(hdr), comments="# ")
-                        counts_dir.mkdir(exist_ok=True)
-                        for kind, values in counts.items():
-                            target = folder / meta["count_files"][kind]
-                            with target.open("x", encoding="utf-8") as output:
-                                created.append(target)
-                                title = "raw" if kind == "raw" else "raw minus matched background"
-                                np.savetxt(output, np.column_stack((snapshot["xy"][:, 0], values)), delimiter=",",
-                                           fmt="%.17g", header=f"{title}, wavelength_nm, counts; see ../{sidecar.name}")
-                        json.dump(meta, details, indent=1, default=str)
-            except Exception:
-                for incomplete in created:
-                    incomplete.unlink(missing_ok=True)
-                raise
+            with path.open("x", encoding="utf-8") as spectrum:
+                created.append(path)
+                with sidecar.open("x", encoding="utf-8") as details:
+                    created.append(sidecar)
+                    np.savetxt(spectrum, snapshot["xy"], delimiter=",", fmt=["%.4f", "%.4f"], header="\n".join(hdr), comments="# ")
+                    counts_dir.mkdir(exist_ok=True)
+                    for kind, values in counts.items():
+                        target = folder / meta["count_files"][kind]
+                        with target.open("x", encoding="utf-8") as output:
+                            created.append(target)
+                            title = "raw" if kind == "raw" else "raw minus matched background"
+                            np.savetxt(output, np.column_stack((snapshot["xy"][:, 0], values)), delimiter=",",
+                                       fmt="%.17g", header=f"{title}, wavelength_nm, counts; see ../{sidecar.name}")
+                    json.dump(meta, details, indent=1, default=str)
+        except Exception:
+            for incomplete in created:
+                incomplete.unlink(missing_ok=True)
+            raise
+        return path
+
+    def _write_spectrum(self, path, snapshot, series=None):
+        try:
+            path = self._write_files(path, snapshot, series)
         except Exception as e:
             Q.QMessageBox.warning(self, APP_NAME, f"Spectrum not saved: {e!r}")
             return False
+        us, bridged = snapshot["integration"], snapshot["bridged"]
+        sub, matched, folder = snapshot["dark"] is not None, snapshot["matched_dark"], path.parent
         self._log(f"spectrum saved: {path} ({us / 1000:g} ms, {'dark-subtracted' if sub else 'raw'}"
                   f"{', ' + str(len(bridged)) + ' hot/cold pixels bridged' if bridged else ''})")
         note = "raw and corrected counts" if matched is not None else "raw counts only, no matched background"
@@ -2330,6 +2575,7 @@ class Window(Q.QMainWindow):
                 self._on_detached(); return
             if t == "scan":
                 self.latest, self.latest_int, self.latest_t = e["y"], e["int_us"], e.get("t_ns"); self._scan_new = True
+                self._recording_scan = self.latest_t if self.state == "RECORDING" else None
             elif t == "slot":
                 self._on_slot(e)
             elif t == "state":
@@ -2404,6 +2650,7 @@ class Window(Q.QMainWindow):
                 if not e.get("inherited"):
                     self.m["darks"].setText(str(int(self.m["darks"].text()) + 1 if self.m["darks"].text().isdigit() else 1))
             elif t == "run":
+                self._recording_scan = None
                 if self.viewing is not None:
                     self._close_recorded_run()
                 if self.run_dir != e["dir"]:
@@ -2428,6 +2675,7 @@ class Window(Q.QMainWindow):
                 self._log(f"run closed: {e['dir']} rows {e['rows']}"); self._closed_run = True
                 self._set_setup_visible(self.settings.value("setup_visible", True, type=bool), remember=False)
                 self.run_plan = None; self.run_times = None; self._update_schedule()
+                self._repeat_state_changed()
                 if self.workspace is None:
                     self._apply_previous_setup()    # the next run follows from the one that just closed
                 if self.cb_weather.isChecked():
@@ -2449,6 +2697,7 @@ class Window(Q.QMainWindow):
             elif t == "run_interrupted":
                 self._log(f"run interrupted (resumable): {e['dir']}"); self._closed_run = True
                 self.run_plan = None; self.run_times = None; self._update_schedule()
+                self._repeat_state_changed()
 
     # =================================================================== background recorder: attach / detach / resume
     def _try_attach(self, serial=None) -> bool:
@@ -2814,7 +3063,7 @@ class Window(Q.QMainWindow):
             self.l_dark.set_data(x[show], d[show] * k)
         else:
             self.l_dark.set_data([], [])
-        self.l_sat.set_ydata([self._sat() * k] * 2); self.l_sat.set_visible(not self.cb_dark.isChecked())
+        self.l_sat.set_ydata([self._sat() * k] * 2); self.l_sat.set_visible(d is None or not self.cb_dark.isChecked())
         a0.set_yscale("log" if self.cb_log.isChecked() else "linear"); a0.set_ylabel("Counts/s" if k != 1 else "Counts")
         if not self.cb_log.isChecked():
             a0.yaxis.set_major_formatter(THOUSANDS)
@@ -2830,9 +3079,10 @@ class Window(Q.QMainWindow):
         peak = float(np.max(y[show])) if show.any() else 0
         hidden = int((~show[channels]).sum())
         edge_info = f", {len(x) - len(xx)} terminal channels hidden" if len(xx) < len(x) else ""
-        dark_info = "matched dark available" if d is not None else "no matched dark"
+        dark_info = "no matched dark" if d is None else (
+            "matched dark subtracted" if self.cb_dark.isChecked() else "matched dark available")
         if d is not None and self.dark_source:
-            dark_info = self.dark_source.split(" (", 1)[0] + (" subtracted" if self.cb_dark.isChecked() else " available")
+            dark_info = "Reused background" + (" subtracted" if self.cb_dark.isChecked() else " available")
         if hidden:
             hot_info = f"{hidden} hot/cold pixels hidden"
         elif not self.cb_mask.isChecked():
@@ -2853,7 +3103,7 @@ class Window(Q.QMainWindow):
     def _draw_recent(self):
         """The lower Spectrum plot: the 24 stored slots up to the slider's position, newest brightest. The slider runs from
         the start of usable light to the newest slot; at the far right it stays on the newest slot as new ones arrive."""
-        if self.axis is None and self.latest is None:
+        if self._navigating or (self.axis is None and self.latest is None):
             return
         x = self.viewing["wl"] if self.viewing is not None else self._x()
         a0, a1 = self.c_spec.ax
@@ -2992,6 +3242,10 @@ class Window(Q.QMainWindow):
         canvas.draw_idle()
 
     def _on_click(self, ev):
+        if ev.inaxes in self.c_spec.ax and self.spec_tb.mode and not ev.dblclick:
+            self._manual_view()
+            self._full_hold = False
+            self._navigating = True
         if ev.dblclick and ev.inaxes in self.c_cal.ax:
             self._draw_cal(); return
         if ev.dblclick and ev.inaxes in self.c_spec.ax:
@@ -3003,9 +3257,10 @@ class Window(Q.QMainWindow):
 
     def _on_release(self, ev):
         """A pan/zoom made with the toolbar is kept (Auto-scale unticks itself)."""
-        if getattr(self.spec_tb, "mode", "") and ev.inaxes in self.c_spec.ax:
-            self._manual_view(); self._full_hold = False
+        if self._navigating:
+            self._navigating = False
             self._a1_ylim = self.c_spec.ax[1].get_ylim()
+            self._draw_recent()
 
     def _cal_fit_y(self):
         a0, a1 = self.c_cal.ax; xl = a0.get_xlim()
@@ -3358,6 +3613,12 @@ class Window(Q.QMainWindow):
                                           "reopen this window). Stop or interrupt the run from that icon's menu or from this window.")
             if self.link is not None:
                 self.link.close(); self.link = None
+        self._repeat_timer.stop()
+        self.repeat_clock.stop()
+        if self._repeat_save is not None:
+            self._repeat_writer.submit(self._repeat_save["writer"].finish, "Window closed")
+            self._repeat_save = None
+        self._repeat_writer.shutdown(wait=False)
         self.engine.send("quit")
         self.engine.join(15)
         if self.workspace is None:

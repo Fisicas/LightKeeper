@@ -18,8 +18,8 @@ at a forest edge, with the vegetation red edge near 700 nm and both branches of 
 - **Raw data on a fixed grid.** Each slot (default 1 s) stores the per-pixel mean and standard deviation of every scan
   in that slot, plus the exposure, saturation and timing. Files are HDF5 and rotate hourly. Nothing is dark-subtracted,
   smoothed or resampled.
-- **Fixed exposure by default.** A run records at one integration time (500 ms) unless you choose automatic exposure,
-  which moves along a ladder of integration times.
+- **Fixed exposure by default.** Fresh run setups start at 50 ms with saturation backoff in 10 ms steps down to 10 ms.
+  Automatic exposure uses a ladder of integration times. Restored setups retain their settings.
 - **Dark sets you can trust.** Before and after the run, LightKeeper records darks at every integration time the run
   can use: the fixed time (or the whole ladder), the burst time, and a second long time for the dark-drift model.
   Each dark set also lists the detector's hot and cold pixels, which the display hides; the raw data keep them.
@@ -105,13 +105,13 @@ LightKeeper searches standalone and paired runs under **Save in** for each seria
 
 HDF5 keeps raw detector counts in `blocks/mean` and `burst/spectrum`. The corresponding `mean_corrected` and `spectrum_corrected` arrays contain raw minus the matched mean background at acquisition time, in counts. Missing matches have `background_matched=0` and NaN corrected values. No interpolation, masking or time normalization is applied to these arrays. Saving both increases storage, particularly with **Save every frame**.
 
-In live view, choose **Repeat save…** on each instrument tab. Each active series shows the number of distinct scans saved, percent complete and estimated time remaining. Additional detected Maya2000 Pro and USB650 units have live preview tabs. Disconnect additional previews before launching or resuming a scheduled pair. The combined plot and paired recorder use the two primary instruments.
+In live view or during ordinary recording, choose **Repeat save…** on each instrument tab. Each active series shows the number of distinct scans saved, percent complete and estimated time remaining. During a run, the series uses individual scans already sent to the display and pauses during bursts and darks. Keep the window open for the series. Repeat Save checks free space before every export and enforces the minimum interval using scan timestamps. An export failure stays visible on the instrument progress row until dismissed or restarted. Additional detected Maya2000 Pro and USB650 units have live preview tabs. Disconnect additional previews before launching or resuming a scheduled pair. The combined plot and paired recorder use the two primary instruments.
 
 Single and repeated saves retain the selected display processing in the main DPT. The JSON links to full-channel raw and, when available, background-subtracted DPT files in `counts/`. Both use the selected wavelength axis in nm and counts without pixel bridging or rate conversion. A matched live dark takes priority over archive reuse.
 
 ## Quick start
 
-On a 64-bit Intel or AMD PC running Windows 10 or 11, download `LightKeeper-0.7.0-Windows-x64-Setup.exe` and double-click it.
+On a 64-bit Intel or AMD PC running Windows 10 or 11, download `LightKeeper-0.7.1-Windows-x64-Setup.exe` and double-click it.
 Setup includes the private Python runtime and USB drivers for the Maya2000 Pro and USB650.
 [Latest GitHub release](https://github.com/Fisicas/LightKeeper/releases/latest)
 See [Windows setup](docs/windows.md) or the [Ubuntu setup and USB instructions](docs/linux.md).

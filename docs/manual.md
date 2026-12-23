@@ -27,7 +27,7 @@ scan per update), as OceanView does. Spectrometers plugged in later are picked u
 | Metric strip | Slots recorded, integration time, scans per slot, peak counts, saturated slots, bursts, dark sets and data written. On the right: the next event (start countdown, next burst, stop) and the background recorder it is attached to. |
 | Setup panel | Spectrometer; Live view (with **Take dark set…**); Run (label, geometry, notes, folder); Schedule; Acquisition (time slot, integration range, bursts, dark sets). **Show advanced settings** opens the ladder, dark time per integration time, SD storage, site and restart resume. |
 | Time range (Waterfall, Time series) | **Usable daylight (auto)** draws only where the 420–700 nm dark-corrected signal stays above 1 % of the day's bright level for 5 min; **All data** or **Custom** from/to; **Reset** returns to auto. The range drawn is quoted next to it. **Open recorded run…** shows a finished run read-only, dark-corrected with its pre-run dark set. |
-| Spectrum tab | **Save spectrum** (Ctrl+S) writes a two-column `.dpt` (wavelength nm and signal) plus a `.json` with the details. **Repeat save…** saves a set number of fresh live scans at a minimum interval. The toolbar includes Auto-scale, **Fit y** within the current wavelength range, **Fit X/Y** to restore the display range and fit both axes, and **Display → Show all detector channels** to include terminal channels. Exports include every detector channel. |
+| Spectrum tab | **Save spectrum** (Ctrl+S) writes a two-column `.dpt` (wavelength nm and signal) plus a `.json` with the details. **Repeat save…** saves a set number of fresh live scans at a minimum interval in live view or during recording. The toolbar includes Auto-scale, **Fit y** within the current wavelength range, **Fit X/Y** to restore the display range and fit both axes, and **Display → Show all detector channels** to include terminal channels. Exports include every detector channel. |
 | Waterfall | Recorded spectra over time: spectral shape normalised at 780–820 nm, log₁₀ counts/s, ratio to the first slot, or **Raw counts, as recorded** (mean counts per scan as stored: no dark subtraction, no scaling to a wavelength or to integration time, so a change of integration time shows as a step). **Cursor** reads the wavelength, time and value at a click. |
 | Time series | The default panels show the mean 420–700 nm count rate, narrow R:FR, B:G, and integration time with scan and saturation markers. The other ratios are optional. |
 
@@ -84,7 +84,7 @@ setup panel can never change a value.
    - **Start mode "Now":** recording starts at once.
    - **Start mode "At a set time":** the banner shows STANDBY until the start time.
 6. **Recording.** Each slot (default 1 s) stores the per-pixel mean and SD of the n raw scans in that slot.
-   - **Exposure:** fixed at the **Exposure** time (default 500 ms). With **Automatic**, the integration time steps along
+   - **Exposure:** fixed at the **Exposure** time (fresh setup 50 ms, with 10 ms saturation backoff steps down to 10 ms). With **Automatic**, the integration time steps along
      the ladder within the **Auto range**, never below 8 ms on a Maya2000 Pro.
    - **Frames:** at 8 or more frames per slot, frames are read without any idle time. A frame belongs to the slot its return
      time falls in, so a slot holds 99 or 100 frames at 10 ms, not exactly 100.
@@ -372,7 +372,19 @@ Process files: `%LOCALAPPDATA%\LightKeeper\`, holding:
 - `logs\`: supervisor, recorder and watchdog logs. A native crash leaves a Python traceback in the recorder log through
   `faulthandler`.
 
+**Repeat save during a run**
+
+Choose **Repeat save** on each instrument tab during normal recording. Each series uses individual scans the recorder already sends to the display (up to five per second, minimum interval 0.2 s). These are samples from the run, not additional exposures or slot averages. The actual interval can be longer. The counts folder includes raw counts and, when a matching dark is available, corrected counts.
+
+The interval is the minimum separation between scan timestamps. LightKeeper skips scans that arrive too early. Use each JSON file's `scan_time_ns` (Unix time in nanoseconds) for the actual timing. A backward clock jump stops that series. The series pauses during bursts and darks and waits for a fresh scan afterward. Progress counts completed exports.
+
+Before each export, LightKeeper checks free space against the estimated remaining recording data, pending series on that volume and a 256 MiB margin. These are estimates. Other programs can still use the space. If there is too little space or a write fails, the affected export series stops. The recorder continues independently. The failure stays visible beside the instrument name until you dismiss it or start a new series. Hover over the message for details.
+
+Closing the display ends Repeat Save after any pending write. The background recorder continues. The application log folder contains `repeat_save.jsonl` with series IDs, instrument serial numbers, final counts and any write errors, provided the log folder is writable.
+
 **Spectrum tab cursor and slider.**
+- Right-click the wavelength label or cursor readout and choose **Clear all cursors on this display**. The other instrument keeps its cursor. Cursor mode stays on.
+- Select Pan and drag inside a plot to move the view. A cursor outside the visible wavelength range reappears when you pan back.
 - **Cursor:** tick it, then click or drag on either plot. It snaps to a pixel and shows the wavelength, the live value and the value in the newest slot shown. Arrow keys move it one pixel, Shift+arrow ten. The toolbar's pan and zoom tools take the click while they are on.
 - **Slider, under the plots:** moves the lower plot through the run. It shows the 24 stored slots up to that time, newest brightest. Far left is the start of usable light, as defined for the time range above; far right is the present, or the end of the run, and stays on the newest slot as new ones arrive.
 - **Spacing:** it steps through the stored slots, of which a window keeps up to 1,500 per run, about every 32 s over a full day. The recorded files keep every slot.

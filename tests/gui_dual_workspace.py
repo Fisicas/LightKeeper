@@ -61,6 +61,7 @@ try:
         page.latest_t = time.time_ns()
         page._set_state("PREVIEW")
         page._start_repeat_save(qa / "extra", 5, 30)
+    wait(lambda: all(page.repeat_bar.value() == 1 for page in [maya, *extras]))
     assert all(page.repeat_bar.isVisible() and page.repeat_bar.value() == 1 for page in [maya, *extras])
     for page in [maya, *extras]:
         page._stop_repeat_save("Stopped")
@@ -84,13 +85,24 @@ try:
     assert len(window.lines["maya"].get_xdata()) != len(window.lines["usb650"].get_xdata())
     assert all(np.nanmax(line.get_ydata()) == 1 for line in window.lines.values())
     assert maya.latest_int != usb.latest_int
+    for page in (maya, usb):
+        assert page._plan().int_ms == 50 and page._plan().backoff_step_ms == 10
+        page.cb_spec_cur.setChecked(True)
+        page.spec_cursor._place(550)
+    window.overlay_cursor_toggle.setChecked(True)
+    window.overlay_cursor._place(620)
+    maya.spec_cursor.menu.actions()[1].trigger()
+    assert maya.spec_cursor.x is None and maya.spec_cursor.on
+    assert usb.spec_cursor.x is not None and window.overlay_cursor.x is not None
+    window.overlay_cursor.menu.actions()[0].trigger()
+    assert window.overlay_cursor.x is None and usb.spec_cursor.x is not None
     assert maya._plan().reuse_background and usb._plan().reuse_background
     usb.cb_reuse.setChecked(False)
     assert maya._plan().pre_darks and usb._plan().pre_darks
     maya.cb_reuse.setChecked(True)
     for page in (maya, usb):
         page._start_repeat_save(qa / "counts_test", 4, 30)
-        assert page.repeat_bar.isVisible() and page.repeat_bar.value() == 1
+        wait(lambda: page.repeat_bar.isVisible() and page.repeat_bar.value() == 1)
         assert "25%" in page.repeat_bar.format() and "finish" in page.repeat_detail.text()
     maya._stop_repeat_save("Stopped")
     assert not maya.repeat_bar.isVisible() and usb.repeat_bar.isVisible()
@@ -113,6 +125,20 @@ try:
     assert maya.fiber_edit.text() != usb.fiber_edit.text()
     window.start_button.click()
     wait(lambda: all(page.state == "RECORDING" and page._slot_count >= 3 for page in window.windows.values()))
+    # These are separate recorder processes, both exporting while their run continues.
+    start_slots = [page._slot_count for page in (maya, usb)]
+    for page, count in ((maya, 10), (usb, 20)):
+        assert page.btn_repeat_spec.isEnabled()
+        page._start_repeat_save(qa / "during_run", count, 0.3)
+    wait(lambda: all(page._repeat_save is None for page in (maya, usb)))
+    records = [read_json(f) for f in (qa / "during_run").glob("*.json")]
+    assert len(records) == 30
+    for index, page in enumerate((maya, usb)):
+        saved = [r for r in records if r["device"]["serial"] == page.info["serial"]]
+        assert len(saved) == len({r["scan_time_local"] for r in saved}) == (10 if page is maya else 20)
+        assert np.all(np.diff(sorted(r["scan_time_ns"] for r in saved)) >= 300_000_000)
+        assert all(r["recording_dir"] == page.run_dir and r["scans_averaged"] == 1 for r in saved)
+        assert page._slot_count > start_slots[index] and page.state == "RECORDING"
     pair = window.pair
     assert {stream.plan.fiber_id for stream in pair.streams.values()} == {"fiber-south", "fiber-sky"}
     assert len({stream.plan.resolved_start_local for stream in pair.streams.values()}) == 1

@@ -1,6 +1,6 @@
 # Windows setup
 
-1. On an x64 Windows 10 or 11 PC, double-click `LightKeeper-0.7.0-Windows-x64-Setup.exe`. Keep **Install USB drivers**
+1. On an x64 Windows 10 or 11 PC, double-click `LightKeeper-0.7.1-Windows-x64-Setup.exe`. Keep **Install USB drivers**
    selected for a fresh Maya2000Pro and USB650 station.
 2. Approve the Windows administrator prompt if Setup needs to add the Visual C++ Runtime or USB drivers. Restart Windows
    if asked. If the Visual C++ setup requests a restart before LightKeeper is installed, reopen the installer after restarting.
@@ -24,7 +24,7 @@ requirements and build into a new directory. These commands are for creating the
 
 ```text
 python -m pip install -r requirements-windows-build.txt
-python -X utf8 tools/build_windows.py --output dist/windows-0.7.0
+python -X utf8 tools/build_windows.py --output dist/windows-0.7.1
 ```
 
 The builder downloads and verifies the upstream driver archive and Microsoft Visual C++ Redistributable, freezes the
