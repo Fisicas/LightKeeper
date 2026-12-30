@@ -325,7 +325,8 @@ class DualWindow(Q.QMainWindow):
             self.axis.add_collection(segments, autolim=False)
             self.gap_segments[key] = segments
             options = self.trace_menu.addMenu(instrument.label)
-            options.addSection(instrument.label)
+            options.addAction(instrument.label).setEnabled(False)
+            options.addSeparator()
             self.trace_styles[key] = TraceColor(self.lines[key], options, self.settings, f"overlay/{key}",
                                                 instrument.color, False, self._overlay_legend, segments)
             options.addSeparator()

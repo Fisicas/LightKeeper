@@ -39,6 +39,8 @@ def choose(key, label, swatch=False):
     QtTest.QTest.mouseClick(canvas, QtCore.Qt.MouseButton.RightButton, pos=pos)
     menu = window.trace_styles[key].menu
     assert menu.isVisible(), key
+    assert menu.actions()[0].text() == window.lines[key].get_label()
+    assert menu.grab().save(str(qa / f"legend_{key}_{label.replace(' ', '_')}.png"))
     action = next(a for a in menu.actions() if a.text() == label)
     QtTest.QTest.mouseClick(menu, QtCore.Qt.MouseButton.LeftButton, pos=menu.actionGeometry(action).center())
     assert not menu.isVisible()

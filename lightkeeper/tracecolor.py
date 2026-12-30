@@ -73,7 +73,7 @@ class TraceColor:
             group.addAction(action)
         self.by_nm.triggered.connect(lambda: self.set_style(True))
         self.uniform.triggered.connect(lambda: self.set_style(False))
-        menu.addAction("Choose uniform color…", self.pick_color)
+        self.choose = menu.addAction("Choose uniform color…", self.pick_color)
         menu.addAction("Reset trace color", self.reset)
         self._apply()
 
@@ -100,7 +100,7 @@ class TraceColor:
         (self.by_nm if self.rainbow else self.uniform).setChecked(True)
         swatch = QtGui.QPixmap(14, 14)
         swatch.fill(QtGui.QColor(self.color))
-        self.uniform.setIcon(QtGui.QIcon(swatch))
+        self.choose.setIcon(QtGui.QIcon(swatch))
         self.line.set_color(NEUTRAL if self.rainbow else self.color)
         if self.gaps is not None:
             self.gaps.set_color(self.line.get_color())
