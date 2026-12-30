@@ -382,6 +382,14 @@ Before each export, LightKeeper checks free space against the estimated remainin
 
 Closing the display ends Repeat Save after any pending write. The background recorder continues. The application log folder contains `repeat_save.jsonl` with series IDs, instrument serial numbers, final counts and any write errors, provided the log folder is writable.
 
+**Spectrum trace colors**
+
+On each instrument's **Spectrum** tab, select **Display → Trace color**. **Color by wavelength** is the default for the current scan. Choose **Uniform color** to reuse your last solid color or **Choose uniform color…** to pick another. The matched dark, saturation line and recent slots keep their own colors.
+
+On **Combined spectrum**, right-click an instrument name or swatch in the legend, or use **Display → Trace colors**. Maya2000 Pro starts green and USB650 starts yellow. If both use wavelength colors, the Maya trace is thicker. Clear **Show trace** to hide one instrument or select **Show only this trace** to isolate it. The hidden entry stays in the legend so you can restore it with **Show both traces**. These controls also work during paired archive review. Color choices persist independently for each view. Visibility resets when you reopen the workspace.
+
+The gradient uses the displayed wavelength in nm, independent of zoom. It interpolates the CzernyScope palette from 380 to 780 nm and uses gray outside that range. Colors are a visual guide only. Changing them leaves the wavelength grid, counts, masks, cursor values and saved spectra unchanged.
+
 **Spectrum tab cursor and slider.**
 - Right-click the wavelength label or cursor readout and choose **Clear all cursors on this display**. The other instrument keeps its cursor. Cursor mode stays on.
 - Select Pan and drag inside a plot to move the view. A cursor outside the visible wavelength range reappears when you pan back.

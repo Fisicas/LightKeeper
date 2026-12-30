@@ -13,6 +13,17 @@ It is the sibling of [GammaKeeper](https://github.com/Fisicas/GammaKeeper), with
 same rules and look, but for optical spectra (ultraviolet to near-infrared) instead of gamma-ray spectra. The trace behind the logo is real: daylight through a diffuser
 at a forest edge, with the vegetation red edge near 700 nm and both branches of the O₂ A-band at 760 nm, at the detector's full resolution.
 
+## Color by wavelength
+
+The Maya2000 Pro and USB650 live scans now default to a continuous wavelength gradient. Choose
+**Display → Trace color** to switch to a uniform color. In **Combined spectrum**, right-click either
+legend entry to change its color, hide it, or show it alone. The combined view starts with two solid colors.
+
+![Combined simulator plot with the Maya2000 Pro curve colored by wavelength and the USB650 curve in yellow](docs/images/simulator-wavelength-colors.png)
+
+*Built-in simulator, raw counts, 345–855 nm view. Maya2000 Pro at 20 ms and USB650 at 100 ms.
+The gradient spans 380–780 nm. Gray continues the curve outside that band. No peak normalization or dark subtraction.*
+
 ## What it does
 
 - **Raw data on a fixed grid.** Each slot (default 1 s) stores the per-pixel mean and standard deviation of every scan

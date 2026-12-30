@@ -19,6 +19,7 @@ from .icons import icon
 from .procs import app_home, live_sessions, set_window_holds, watched_runs
 from .schedule import estimates, following_day
 from .storage import LOCAL_TZ, local_dt
+from .tracecolor import TraceColor, trace_legend
 
 SHARED_FIELDS = {
     "label_edit": ("textChanged", "text", "setText"),
@@ -301,15 +302,7 @@ class DualWindow(Q.QMainWindow):
             action.setEnabled(False)
             action.toggled.connect(self._overlay_options_changed)
             self.overlay_cal[key] = action
-        colors = menu.addMenu("Trace colors")
-        self.colors = {}
-        self.color_actions = {}
-        for key, instrument in INSTRUMENTS.items():
-            stored = QtGui.QColor(self.settings.value(f"overlay/{key}_color", instrument.color))
-            self.colors[key] = stored.name() if stored.isValid() else instrument.color
-            self.color_actions[key] = colors.addAction(instrument.label + "…", lambda _checked=False, k=key: self._pick_color(k))
-            self._show_color(key)
-        colors.addAction("Reset colors", self._reset_colors)
+        self.trace_menu = menu.addMenu("Trace colors")
         help_action = menu.addAction("Wheel zooms y, Shift+wheel zooms x, Ctrl+wheel zooms both")
         help_action.setEnabled(False)
         display_button.setMenu(menu)
@@ -324,12 +317,29 @@ class DualWindow(Q.QMainWindow):
         layout.addWidget(self.overlay_cursor_info)
         self.lines = {}
         self.gap_segments = {}
+        self.trace_styles = {}
+        self.show_trace = {}
         for key, instrument in INSTRUMENTS.items():
-            self.lines[key], = self.axis.plot([], [], linewidth=1.35, color=self.colors[key], label=instrument.label)
-            segments = LineCollection([], linewidths=self.lines[key].get_linewidth(), colors=self.colors[key], zorder=2)
+            self.lines[key], = self.axis.plot([], [], linewidth=1.35, color=instrument.color, label=instrument.label)
+            segments = LineCollection([], linewidths=self.lines[key].get_linewidth(), zorder=2)
             self.axis.add_collection(segments, autolim=False)
             self.gap_segments[key] = segments
-        self.legend = self.axis.legend(loc="upper right", frameon=True)
+            options = self.trace_menu.addMenu(instrument.label)
+            options.addSection(instrument.label)
+            self.trace_styles[key] = TraceColor(self.lines[key], options, self.settings, f"overlay/{key}",
+                                                instrument.color, False, self._overlay_legend, segments)
+            options.addSeparator()
+            show = options.addAction("Show trace")
+            show.setCheckable(True)
+            show.setChecked(True)
+            show.triggered.connect(lambda checked, k=key: self._show_traces(
+                set(INSTRUMENTS) if checked else set(INSTRUMENTS) - {k}))
+            self.show_trace[key] = show
+            options.addAction("Show only this trace", lambda checked=False, k=key: self._show_traces({k}))
+            options.addAction("Show both traces", lambda: self._show_traces(set(INSTRUMENTS)))
+        self.trace_menu.addAction("Reset colors", self._reset_colors)
+        self._overlay_legend()
+        self.canvas.installEventFilter(self)
         self.empty_overlay = self.axis.text(0.5, 0.53, "Waiting for spectra from the instruments",
                                              transform=self.axis.transAxes, ha="center", color=theme.TEXT2)
         self.overlay_cursor = ui.WavelengthCursor(self.canvas, self.overlay_tb, lambda: [self.axis],
@@ -348,29 +358,54 @@ class DualWindow(Q.QMainWindow):
         layout.addWidget(self.overlay_status)
         self.pages.addWidget(panel)
 
-    def _show_color(self, key):
-        color = QtGui.QColor(self.colors[key])
-        swatch = QtGui.QPixmap(14, 14)
-        swatch.fill(color)
-        self.color_actions[key].setIcon(QtGui.QIcon(swatch))
+    def _overlay_legend(self):
+        # With the same wavelength palette, use weight to keep both traces identifiable.
+        both = all(s.rainbow and s.line.get_visible() for s in self.trace_styles.values())
+        for key, style in self.trace_styles.items():
+            width = 2.4 if key == "maya" else 1.0
+            style.band.set_linewidth(width if both else 1.5)
+            style.line.set_linewidth(width if both else 1.35)
+            self.gap_segments[key].set_linewidth(style.line.get_linewidth())
+        self.legend = trace_legend(self.axis, self.trace_styles.values(), frameon=True)
+        for key, text in zip(INSTRUMENTS, self.legend.get_texts()):
+            if both:
+                text.set_text(text.get_text() + (" (thick)" if key == "maya" else " (thin)"))
+            elif not self.lines[key].get_visible():
+                text.set_text(text.get_text() + " (hidden)")
+                text.set_alpha(0.65)
 
-    def _pick_color(self, key):
-        chosen = Q.QColorDialog.getColor(QtGui.QColor(self.colors[key]), self, f"{INSTRUMENTS[key].label} curve color")
-        if chosen.isValid():
-            self._set_color(key, chosen.name())
+    def eventFilter(self, obj, event):
+        # Handle the legend before Matplotlib can start a right-button pan or zoom.
+        if (event.type() == QtCore.QEvent.Type.MouseButtonPress and obj is self.canvas
+                and event.button() == QtCore.Qt.MouseButton.RightButton):
+            x, y = self.canvas.mouseEventCoords(event.position())
+            if self.legend.get_window_extent().contains(x, y):
+                # Use the whole row, including the swatch and whitespace beside a short name.
+                centers = [text.get_window_extent().get_points()[:, 1].mean() for text in self.legend.get_texts()]
+                key = list(INSTRUMENTS)[np.argmin(np.abs(np.asarray(centers) - y))]
+                self.trace_styles[key].menu.popup(event.globalPosition().toPoint())
+                return True
+        return super().eventFilter(obj, event)
+
+    def _show_traces(self, visible):
+        for key, line in self.lines.items():
+            line.set_visible(key in visible)
+            self.gap_segments[key].set_visible(key in visible)
+            self.show_trace[key].setChecked(key in visible)
+            self.show_trace[key].setEnabled(key not in visible or len(visible) > 1)
+        self._overlay_legend()
+        self._overlay_options_changed()
+
+    @property
+    def colors(self):
+        return {key: style.color for key, style in self.trace_styles.items()}
 
     def _reset_colors(self):
-        for key, instrument in INSTRUMENTS.items():
-            self._set_color(key, instrument.color)
+        for style in self.trace_styles.values():
+            style.reset()
 
     def _set_color(self, key, color):
-        self.colors[key] = color
-        self.settings.setValue(f"overlay/{key}_color", color)
-        self._show_color(key)
-        self.lines[key].set_color(color)
-        self.gap_segments[key].set_color(color)
-        self.legend.get_lines()[list(INSTRUMENTS).index(key)].set_color(color)
-        self.canvas.draw_idle()
+        self.trace_styles[key].set_style(False, color)
 
     def _select_page(self, index):
         self.pages.setCurrentIndex(index)
@@ -907,6 +942,12 @@ class DualWindow(Q.QMainWindow):
         self._overlay_ceilings = []
         for key, sample in samples.items():
             segments = []
+            if not self.lines[key].get_visible():
+                self.lines[key].set_data([], [])
+                self.gap_segments[key].set_segments([])
+                self.trace_styles[key].refresh()
+                labels.append(f"{INSTRUMENTS[key].label} · hidden")
+                continue
             if sample is None:
                 x, y = (), ()
                 detail = "no spectrum at this time" if self.archive is not None else "no current spectrum"
@@ -935,6 +976,7 @@ class DualWindow(Q.QMainWindow):
                     self._overlay_ceilings.append(sample.native_max_counts * (1e6 / sample.int_us if per_second else 1))
             self.lines[key].set_data(x, y)
             self.gap_segments[key].set_segments(segments)
+            self.trace_styles[key].refresh()
             gaps_joined = gaps_joined or bool(segments)
             labels.append(f"{INSTRUMENTS[key].label} · {detail}")
         if len(trace_times) == 2:

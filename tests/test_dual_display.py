@@ -7,9 +7,28 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from PySide6 import QtWidgets as Q
+from PySide6 import QtGui, QtWidgets as Q
 
 from lightkeeper.dualui import DualWindow
+from lightkeeper.tracecolor import visible_segments, wavelength_colors
+
+
+class TracePaletteTests(unittest.TestCase):
+    def test_native_order_gaps_and_visible_edges(self):
+        x = np.array([850., 750., 550., 550., 515., 400., 300.])
+        y = np.array([10., 0., -2., 3., np.nan, 4., 9.])
+        before = x.copy(), y.copy()
+        np.testing.assert_allclose(visible_segments(x, y), [
+            [[780, 3], [750, 0]], [[750, 0], [550, -2]], [[550, -2], [550, 3]],
+            [[400, 4], [380, 5]],
+        ])
+        np.testing.assert_array_equal(x, before[0])
+        np.testing.assert_array_equal(y, before[1])
+        self.assertEqual(visible_segments([], []).shape, (0, 2, 2))
+        self.assertEqual(visible_segments([800, 900], [1, 2]).size, 0)
+        colors = wavelength_colors([440, 459, 478])
+        np.testing.assert_allclose(colors[0], np.array([136, 153, 237]) / 255)
+        np.testing.assert_allclose(colors[1], (colors[0] + colors[2]) / 2)
 
 
 class DualDisplayTests(unittest.TestCase):
@@ -36,6 +55,40 @@ class DualDisplayTests(unittest.TestCase):
         page.latest_int = int_us
         page.latest_t = 1_796_660_000_000_000_000 + offset_ns
         page.valid = np.ones_like(page.latest, dtype=bool)
+
+    def test_color_choices_survive_redraw_and_reopen(self):
+        window = self.window
+        maya, usb = window.trace_styles.values()
+        self.assertTrue(self.maya.live_color.rainbow and self.usb.live_color.rainbow)
+        self._preview(self.maya, "Maya2000 Pro", [375., 490., 520., 550., 610.], [8, 9, 99, 6, 4], 50000)
+        self.maya.valid[2] = False
+        window._draw_overlay()
+        maya.by_nm.trigger()
+        np.testing.assert_allclose(maya.band.get_segments()[-1], [[490, 1], [550, 6 / 9]])
+        self.assertTrue(np.isnan(maya.line.get_ydata()[2]))
+        self.maya.axis += 10
+        self.maya.cb_cal.setEnabled(True)
+        window._overlay_options_changed()
+        self.assertEqual(maya.band.get_segments()[0][0, 0], 385)
+        window.overlay_cal["maya"].setChecked(False)
+        self.assertEqual(maya.band.get_segments()[0][0, 0], 380)
+        with patch.object(Q.QColorDialog, "getColor", return_value=QtGui.QColor()):
+            maya.pick_color()
+        self.assertTrue(maya.rainbow)
+        with patch.object(Q.QColorDialog, "getColor", return_value=QtGui.QColor("#ad2a77")):
+            usb.pick_color()
+        self.assertEqual(usb.line.get_color(), "#ad2a77")
+        usb.by_nm.trigger()
+        usb.uniform.trigger()
+        self.assertEqual(usb.line.get_color(), "#ad2a77")
+        self.maya.live_color.set_style(False, "#ab9876")
+        window.settings.sync()
+        reopened = DualWindow(auto_confirm=True)
+        self.addCleanup(reopened.close)
+        self.assertTrue(reopened.trace_styles["maya"].rainbow)
+        self.assertEqual(reopened.lines["usb650"].get_color(), "#ad2a77")
+        self.assertEqual(reopened.windows["maya"].l_live.get_color(), "#ab9876")
+        self.assertTrue(reopened.windows["usb650"].live_color.rainbow)
 
     def test_live_dark_selection_axes_and_native_support(self):
         window = self.window
@@ -116,6 +169,12 @@ class DualDisplayTests(unittest.TestCase):
         window.overlay_normalize.setChecked(False)
         window.overlay_dark.setChecked(True)
         self.assertEqual(window.overlay_status.text().count("no matched dark"), 2)
+        window.timeline.setValue(40)
+        style = window.trace_styles["maya"]
+        style.by_nm.trigger()
+        np.testing.assert_allclose(style.band.get_segments()[0], [[550, 90], [500, 180]])
+        window.timeline.setValue(0)
+        np.testing.assert_allclose(style.band.get_segments()[0], [[550, 100], [500, 200]])
         window.timeline.setValue(40)
         maya_line, usb_line = window.lines.values()
         np.testing.assert_array_equal(maya_line.get_xdata(), [550, 500, 470])

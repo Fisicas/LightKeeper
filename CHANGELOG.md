@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Color the current scan by wavelength by default. Each instrument can also use a custom uniform color.
+- Right-click either combined legend entry to change its color, hide or isolate a trace, or restore both traces during live viewing and archive review.
+
 ## 0.7.1 (2026-12-23)
 
 - Use fixed 50 ms integration with 10 ms saturation backoff steps down to 10 ms for fresh run setups. Restored settings are preserved.

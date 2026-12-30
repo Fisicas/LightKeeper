@@ -47,6 +47,7 @@ from .schedule import (SETUP_FIELDS, DEFAULT_LADDER_MS, DEFAULT_OUT_DIR, DEFAULT
 from .storage import LOCAL_TZ, local_dt  # noqa: E402
 
 from . import display, hotpix, night_prompt, runview, theme, weather  # noqa: E402
+from .tracecolor import TraceColor, trace_legend  # noqa: E402
 from .theme import BLUE, GREEN, LAMP, LINE, ORANGE, RED, SURFACE, TEXT, TEXT2, TEXT3, VIOLET  # noqa: E402
 
 # legacy colour names used by the drawing code, mapped onto the theme tokens
@@ -1413,6 +1414,7 @@ class Window(Q.QMainWindow):
         self.cb_edges.toggled.connect(self._fit_xy_now)
         self.cb_mask.setChecked(self.settings.value("hide_hot_pixels", True, type=bool)); self.cb_cal.setEnabled(False)
         self.cb_mask.toggled.connect(lambda on: (self.settings.setValue("hide_hot_pixels", on), self._draw_waterfall()))
+        color_menu = dm.addMenu("Trace color")
         dm.addSeparator()
         hint = dm.addAction("Wheel stretches y, Shift+wheel zooms x, Ctrl+wheel both; double-click resets"); hint.setEnabled(False)
         hint2 = dm.addAction("Pointing at a plot shows the wavelength, pixel and counts there"); hint2.setEnabled(False)
@@ -1477,7 +1479,9 @@ class Window(Q.QMainWindow):
         self.l_live, = a0.plot([], [], color=LAMP, lw=0.9, label="Current scan")
         self.l_dark, = a0.plot([], [], color=VIOLET, lw=0.7, label="Matched dark")
         self.l_sat = a0.axhline(SAT_LEVEL, color=RED, ls=(0, (4, 3)), lw=0.8, alpha=0.8, label="Saturation, 60,000")
-        a0.set_title("Live scan"); a0.set_ylabel("Counts"); a0.legend(loc="upper right")
+        self.live_color = TraceColor(self.l_live, color_menu, self.settings,
+                                     "live", LAMP, True, self._live_legend)
+        a0.set_title("Live scan"); a0.set_ylabel("Counts"); self._live_legend()
         a0.tick_params(labelbottom=False)
         s = self.ax_strip
         s.set_axis_off()
@@ -1485,6 +1489,9 @@ class Window(Q.QMainWindow):
         a1.text(0.5, 0.5, "Recorded slots appear here during a run", transform=a1.transAxes, ha="center", va="center", color=TEXT3)
         a1.set_yticks([])
         self.tabs.addTab(w, "Spectrum")
+
+    def _live_legend(self):
+        trace_legend(self.c_spec.ax[0], [self.live_color])
 
     def _draw_strip(self):
         x = self._x()[self._spectrum_channels()] if self.latest is not None or self.axis is not None else None
@@ -2623,7 +2630,7 @@ class Window(Q.QMainWindow):
                 if i.get("serial") and not str(i.get("serial")).upper().startswith("SIM"):
                     self.settings.setValue("last_serial", str(i.get("serial")))
                 if self.c_spec.ax[0].get_legend() is not None:
-                    self.c_spec.ax[0].legend(loc="upper right")
+                    self._live_legend()
                 self._log(f"connected: {json.dumps(i, default=str)}"); self._update_schedule()
             elif t == "log":
                 self._log(e["text"])
@@ -3059,6 +3066,7 @@ class Window(Q.QMainWindow):
         k = 1e6 / us if self.cb_rate.isChecked() else 1.0
         a0, a1 = self.c_spec.ax
         self.l_live.set_data(x[show], yy[show] * k)
+        self.live_color.refresh()
         if d is not None and not self.cb_dark.isChecked():
             self.l_dark.set_data(x[show], d[show] * k)
         else:
