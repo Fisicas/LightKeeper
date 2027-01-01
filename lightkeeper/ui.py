@@ -37,6 +37,7 @@ from .devices import SIM_ID, list_devices, shutdown_sdk  # noqa: E402
 from . import clock, repeat  # noqa: E402
 from .engine import SAT_LEVEL, Engine  # noqa: E402
 from .icons import ICON_SVG, icon  # noqa: E402,F401
+from .plotzoom import SpectrumZoom
 from .link import RecorderLink  # noqa: E402
 from .locations import location_key, remember_path, resolve_path  # noqa: E402
 from .procs import (app_home, entry_args, gui_python, live_sessions, needs_watching, open_runs, read_json, set_window_holds, spawn_detached,  # noqa: E402
@@ -720,6 +721,10 @@ class Window(Q.QMainWindow):
         self.btn_fullscreen.setObjectName("flat"); self.btn_fullscreen.setToolTip("F11")
         self.btn_fullscreen.clicked.connect(self._toggle_full); top.addWidget(self.btn_fullscreen)
         # metrics
+        self.compact_stats = m.addAction("Compact recording statistics")
+        self.compact_stats.setCheckable(True)
+        self.compact_stats.setChecked(self.settings.value("compact_stats", False, type=bool))
+        self.compact_stats.toggled.connect(self._compact_changed)
         self.metric_row = row = WrappingRow()
         row.setSpacing(28); outer.addLayout(row); self.m = {}; self.metric_groups = {}
         for key, lab in [("slots", "Slots recorded"), ("int", "Integration, ms"), ("n", "Scans per slot"), ("peak", "Peak counts"),
@@ -1352,26 +1357,31 @@ class Window(Q.QMainWindow):
             self._set_setup_visible(restore_setup, remember=False)
         self._set_fullscreen_layout(full)
 
+    def _compact_changed(self, enabled):
+        self.settings.setValue("compact_stats", enabled)
+        self._set_fullscreen_layout(self.isFullScreen())
+
     def _set_fullscreen_layout(self, full):
         self.btn_fullscreen.setText("Exit full screen" if full else "Full screen")
         self.btn_fullscreen.setToolTip("F11 or Esc" if full else "F11")
         self._exit_full_shortcut.setEnabled(full)
-        pad = 6 if full else 10
+        compact = full or self.compact_stats.isChecked()
+        pad = 6 if compact else 10
         self.header_layout.setContentsMargins(16, pad, 16, pad)
         self.header_layout.setSpacing(4 if full else 8)
         self.metric_row.setSpacing(16 if full else 28)
         for key, group in self.metric_groups.items():
-            group.setVisible(not full or key in ("int", "sat"))
+            group.setVisible(not compact or key in ("int", "sat") or (not full and key == "peak"))
             if key in ("int", "sat"):
-                direction = Q.QBoxLayout.Direction.LeftToRight if full else Q.QBoxLayout.Direction.TopToBottom
+                direction = Q.QBoxLayout.Direction.LeftToRight if compact else Q.QBoxLayout.Direction.TopToBottom
                 group.layout().setDirection(direction)
-                group.layout().setSpacing(6 if full else 0)
-        self.link_lbl.setVisible(not full)
+                group.layout().setSpacing(6 if compact else 0)
+        self.link_lbl.setVisible(not compact)
         side, top = (8, 3) if full else (12, 6)
         self.content_layout.setContentsMargins(side, top, side, 0)
-        self.live_info.setVisible(not full)
-        self.live_info_compact.setVisible(full)
-        self.c_spec.ax[0].get_gridspec().set_height_ratios([3.0 if full else 2.0, 0.06, 1.0])
+        self.live_info.setVisible(not compact)
+        self.live_info_compact.setVisible(compact)
+        self._history_layout(full=full)
         self.c_spec.draw_idle()
 
     def _about(self):
@@ -1430,12 +1440,17 @@ class Window(Q.QMainWindow):
         self._repeat_timer.setSingleShot(True)
         self._repeat_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
         self._repeat_timer.timeout.connect(self._save_next_spectrum)
+        self.history_button = Q.QCheckBox("History")
+        self.history_button.setChecked(True)
+        self.history_button.setToolTip("Show recent slots. Drag the wavelength strip vertically to resize them.")
+        self.history_button.toggled.connect(lambda _: self._history_layout())
+        r.addWidget(self.history_button)
         self.cb_spec_cur = Q.QCheckBox("Cursor")
         self.cb_spec_cur.setToolTip("Click or drag on a plot to read the wavelength. Arrow keys move one pixel, Shift+arrow ten.")
         r.addWidget(self.cb_spec_cur)
         # 0.4.2: the cursor and pointer readout gets its own line under the toolbar (long text must not widen the window)
         self.spec_cur_info = Q.QLabel(""); self.spec_cur_info.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Fixed)
-        self.spec_cur_info.setWordWrap(True)
+        self.spec_cur_info.setWordWrap(False)
         self.spec_cur_info.setMinimumHeight(self.spec_cur_info.fontMetrics().height() + 4)
         for c in (self.cb_auto, self.cb_dark, self.cb_rate, self.cb_log, self.cb_mask, self.cb_cal):
             c.toggled.connect(lambda *_: self._draw_live(force=True))
@@ -1488,7 +1503,58 @@ class Window(Q.QMainWindow):
         a1.set_title("Recent slots, newest brightest"); a1.set_xlabel("Wavelength (nm)"); a1.set_ylabel("Dark-corrected counts/s")
         a1.text(0.5, 0.5, "Recorded slots appear here during a run", transform=a1.transAxes, ha="center", va="center", color=TEXT3)
         a1.set_yticks([])
+        self.band_zoom = SpectrumZoom(self.c_spec, self.spec_tb, self.c_spec.ax, self._band_manual,
+                                      self._fit_y_now, self._fit_xy_now, self.spec_cursor, self._remember_y)
+        self._divider = False
+        self._ratio = None
+        self.c_spec.mpl_connect("button_press_event", self._start_divider)
+        self.c_spec.mpl_connect("motion_notify_event", self._move_divider)
+        self.c_spec.mpl_connect("button_release_event", self._end_divider)
         self.tabs.addTab(w, "Spectrum")
+        if self.compact_stats.isChecked():
+            QtCore.QTimer.singleShot(0, self._initial_compact_layout)
+
+    def _initial_compact_layout(self):
+        self._set_fullscreen_layout(self.isFullScreen())
+
+    def _band_manual(self):
+        self._manual_view()
+        self._full_hold = False
+
+    def _remember_y(self, axis):
+        if axis is self.c_spec.ax[1]:
+            self._a1_ylim = axis.get_ylim()
+
+    def _history_layout(self, full=None):
+        if full is None:
+            full = self.isFullScreen()
+        visible = self.history_button.isChecked()
+        live, history = self.c_spec.ax
+        gs = live.get_gridspec()
+        gs.set_height_ratios([self._ratio or (3.0 if full else 2.0), .06, 1.0])
+        live.set_subplotspec(gs[0] if visible else gs[:])
+        live.tick_params(labelbottom=not visible)
+        live.set_xlabel("" if visible else "Wavelength (nm)")
+        for axis in (self.ax_strip, history):
+            axis.set_visible(visible)
+            axis.set_in_layout(visible)
+        for widget in (self.scrub_first, self.scrub, self.scrub_last):
+            widget.setVisible(visible)
+        self.c_spec.draw_idle()
+
+    def _start_divider(self, ev):
+        self._divider = (ev.inaxes is self.ax_strip and ev.button == 1 and not self.spec_tb.mode
+                         and not self.spec_cursor.on and self.history_button.isChecked())
+
+    def _move_divider(self, ev):
+        if self._divider:
+            top, bottom = self.c_spec.ax[0].bbox.y1, self.c_spec.ax[1].bbox.y0
+            fraction = np.clip((top-ev.y)/max(1,top-bottom), .3, .85)
+            self._ratio = float(fraction/(1-fraction))
+            self._history_layout()
+
+    def _end_divider(self, ev):
+        self._divider = False
 
     def _live_legend(self):
         trace_legend(self.c_spec.ax[0], [self.live_color])
@@ -3257,6 +3323,9 @@ class Window(Q.QMainWindow):
         if ev.dblclick and ev.inaxes in self.c_cal.ax:
             self._draw_cal(); return
         if ev.dblclick and ev.inaxes in self.c_spec.ax:
+            if getattr(ev, "key", None) == "shift":
+                self.history_button.toggle()
+                return
             self._a1_ylim = None; self._full_hold = False
             if self.cb_auto.isChecked():
                 self._draw_live(force=True)

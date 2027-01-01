@@ -16,6 +16,7 @@ from . import APP_NAME, VERSION, display, theme, ui
 from .devices import list_devices, paired_device_role, wavelength_digest
 from .dual import INSTRUMENTS, DualRun, StreamPlan, active_dual_runs
 from .icons import icon
+from .plotzoom import SpectrumZoom
 from .procs import app_home, live_sessions, set_window_holds, watched_runs
 from .schedule import estimates, following_day
 from .storage import LOCAL_TZ, local_dt
@@ -88,6 +89,8 @@ class DualWindow(Q.QMainWindow):
         super().__init__()
         self.auto_confirm = auto_confirm
         self.settings = settings()
+        self._plot_settings = (QtCore.QSettings(str(app_home() / "overlay_view.ini"), QtCore.QSettings.Format.IniFormat)
+                               if "--overlay" in sys.argv else self.settings)
         existing = active_dual_runs()
         self.pair = existing[-1] if existing else None
         self.archive = None
@@ -225,8 +228,8 @@ class DualWindow(Q.QMainWindow):
     def _build_overlay(self):
         panel = Q.QWidget()
         layout = Q.QVBoxLayout(panel)
-        layout.setContentsMargins(18, 14, 18, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(8, 3, 8, 4)
+        layout.setSpacing(2)
         self.archive_controls = Q.QWidget()
         archive_row = Q.QHBoxLayout(self.archive_controls)
         archive_row.setContentsMargins(0, 0, 0, 0)
@@ -266,12 +269,24 @@ class DualWindow(Q.QMainWindow):
             button.setToolTip(tip)
             button.clicked.connect(callback)
             controls.addWidget(button)
-        self.overlay_normalize = Q.QCheckBox("Peak normalize")
+        oxygen = Q.QPushButton("O₂ 760")
+        oxygen.setToolTip("Zoom to 750–775 nm and fit both visible spectra in y")
+        oxygen.clicked.connect(lambda: self.band_zoom.range(750, 775))
+        controls.addWidget(oxygen)
+        self.overlay_normalize = Q.QCheckBox("Normalize")
         self.overlay_normalize.setChecked(True)
         self.overlay_normalize.setToolTip("Divide each displayed trace by its own positive peak.")
         self.overlay_normalize.toggled.connect(self._overlay_options_changed)
         controls.addWidget(self.overlay_normalize)
-        self.overlay_dark = Q.QCheckBox("Subtract matched darks")
+        self.band_peak = Q.QCheckBox("Band peak")
+        self.band_peak.setToolTip("Scale each trace to 1 at its highest visible point. Reset with Fit X/Y.")
+        self.band_peak.toggled.connect(self._overlay_options_changed)
+        controls.addWidget(self.band_peak)
+        self._range_timer = QtCore.QTimer(self)
+        self._range_timer.setSingleShot(True)
+        self._range_timer.timeout.connect(self._update_band)
+        self.axis.callbacks.connect("xlim_changed", lambda _: self._schedule_band())
+        self.overlay_dark = Q.QCheckBox("Subtract darks")
         self.overlay_dark.setChecked(True)
         self.overlay_dark.setToolTip("Subtract each instrument's matched covered dark or open-port night background.")
         self.overlay_dark.toggled.connect(self._overlay_options_changed)
@@ -302,6 +317,9 @@ class DualWindow(Q.QMainWindow):
             action.setEnabled(False)
             action.toggled.connect(self._overlay_options_changed)
             self.overlay_cal[key] = action
+        menu.addAction("O₂ B band · 682–695 nm", lambda: self.band_zoom.range(682,695))
+        menu.addAction("Instrument colors", self._instrument_colors)
+        menu.addAction("Wavelength colors", lambda: [st.set_style(True) for st in self.trace_styles.values()])
         self.trace_menu = menu.addMenu("Trace colors")
         help_action = menu.addAction("Wheel zooms y, Shift+wheel zooms x, Ctrl+wheel zooms both")
         help_action.setEnabled(False)
@@ -312,7 +330,7 @@ class DualWindow(Q.QMainWindow):
         self.overlay_cursor_info = Q.QLabel()
         self.overlay_cursor_info.setObjectName("secondary")
         self.overlay_cursor_info.setSizePolicy(Q.QSizePolicy.Policy.Ignored, Q.QSizePolicy.Policy.Fixed)
-        self.overlay_cursor_info.setWordWrap(True)
+        self.overlay_cursor_info.setWordWrap(False)
         self.overlay_cursor_info.setMinimumHeight(self.overlay_cursor_info.fontMetrics().height() + 4)
         layout.addWidget(self.overlay_cursor_info)
         self.lines = {}
@@ -327,7 +345,7 @@ class DualWindow(Q.QMainWindow):
             options = self.trace_menu.addMenu(instrument.label)
             options.addAction(instrument.label).setEnabled(False)
             options.addSeparator()
-            self.trace_styles[key] = TraceColor(self.lines[key], options, self.settings, f"overlay/{key}",
+            self.trace_styles[key] = TraceColor(self.lines[key], options, self._plot_settings, f"overlay/{key}",
                                                 instrument.color, False, self._overlay_legend, segments)
             options.addSeparator()
             show = options.addAction("Show trace")
@@ -353,11 +371,42 @@ class DualWindow(Q.QMainWindow):
         self.canvas.mpl_connect("button_press_event", self._overlay_click)
         self.canvas.mpl_connect("button_release_event", self._overlay_release)
         layout.addWidget(self.canvas, 1)
-        self.overlay_status = Q.QLabel()
-        self.overlay_status.setWordWrap(True)
-        self.overlay_status.setObjectName("secondary")
-        layout.addWidget(self.overlay_status)
+        self.band_zoom = SpectrumZoom(self.canvas, self.overlay_tb, [self.axis], self._overlay_manual,
+                                      self._overlay_fit_y, self._overlay_fit_xy, self.overlay_cursor)
+        footer = Q.QHBoxLayout()
+        self.summary = Q.QLabel()
+        self.summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.summary.setObjectName("secondary")
+        self.summary.setWordWrap(True)
+        footer.addWidget(self.summary, 1)
+        details = Q.QPushButton("Details…")
+        details.clicked.connect(self._overlay_details)
+        footer.addWidget(details)
+        layout.addLayout(footer)
+        self.overlay_status = Q.QLabel(panel)
+        self.overlay_status.hide()
+        self.overlay_status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.pages.addWidget(panel)
+
+    def _overlay_details(self):
+        dialog = Q.QDialog(self)
+        dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle("Spectrum details · current snapshot")
+        dialog.resize(820, 500)
+        box = Q.QVBoxLayout(dialog)
+        text = Q.QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText(self.overlay_status.text().replace("    |    ", "\n\n").replace(
+            "Reused backgrounds: ", "Reused backgrounds:\n").replace(" | ", "\n"))
+        box.addWidget(text)
+        close = Q.QPushButton("Close")
+        close.clicked.connect(dialog.close)
+        box.addWidget(close)
+        dialog.show()
+
+    def _instrument_colors(self):
+        self._set_color("maya", "#60d8ee")
+        self._set_color("usb650", "#ffb356")
 
     def _overlay_legend(self):
         # With the same wavelength palette, use weight to keep both traces identifiable.
@@ -367,6 +416,8 @@ class DualWindow(Q.QMainWindow):
             style.band.set_linewidth(width if both else 1.5)
             style.line.set_linewidth(width if both else 1.35)
             self.gap_segments[key].set_linewidth(style.line.get_linewidth())
+        self.lines["usb650"].set_linestyle("--" if not any(
+            style.rainbow for style in self.trace_styles.values()) else "-")
         self.legend = trace_legend(self.axis, self.trace_styles.values(), frameon=True)
         for key, text in zip(INSTRUMENTS, self.legend.get_texts()):
             if both:
@@ -425,6 +476,11 @@ class DualWindow(Q.QMainWindow):
             self.refresh_devices(supplied or None, error)
         else:
             self.pair_status.setText(self.pair.root.name)
+        if "--overlay" in sys.argv:
+            if not self._plot_settings.contains("overlay/maya_color"):
+                self._instrument_colors()
+            self.tabs.setCurrentIndex(len(self.windows))
+            self.showMaximized()
         self._timer.start()
         self._tick()
 
@@ -794,7 +850,21 @@ class DualWindow(Q.QMainWindow):
                              page.info.get("native_max_counts"),
                              axis_label=page.axis_label if calibrated else "device axis")
 
+    def _schedule_band(self):
+        if self.band_peak.isChecked() and self.band_peak.isEnabled() and not self.overlay_auto.isChecked():
+            self._range_timer.start(40)
+
+    def _update_band(self):
+        if self.band_peak.isChecked() and self.band_peak.isEnabled() and not self.overlay_auto.isChecked():
+            self._overlay_signature = None
+            self._draw_overlay()
+            ui.fit_spectrum_y(self.axis, self.axis.get_xlim())
+            self.canvas.draw_idle()
+
     def _overlay_options_changed(self):
+        self.band_peak.setEnabled(self.overlay_normalize.isChecked())
+        if self.band_peak.isChecked() and self.band_peak.isEnabled() and self.overlay_auto.isChecked():
+            self._overlay_manual()
         self.overlay_rate.setEnabled(not self.overlay_normalize.isChecked())
         self._overlay_signature = None
         self._draw_overlay()
@@ -806,11 +876,17 @@ class DualWindow(Q.QMainWindow):
 
     def _overlay_manual(self):
         self._overlay_full_hold = False
+        if self.overlay_auto.isChecked() and self.band_peak.isChecked():
+            self._overlay_signature = None
         with QtCore.QSignalBlocker(self.overlay_auto):
             self.overlay_auto.setChecked(False)
 
     def _overlay_fit_y(self):
         self._overlay_manual()
+        if self.band_peak.isChecked() and self.overlay_normalize.isChecked():
+            self._range_timer.stop()
+            self._overlay_signature = None
+            self._draw_overlay()
         ui.fit_spectrum_y(self.axis, self.axis.get_xlim())
         self.canvas.draw_idle()
 
@@ -820,12 +896,15 @@ class DualWindow(Q.QMainWindow):
 
     def _overlay_fit_xy(self):
         self._overlay_full_hold = False
+        if self.band_peak.isChecked():
+            self.band_peak.setChecked(False)
         self._fit_overlay_x()
         ui.fit_spectrum_y(self.axis)
         self.canvas.draw_idle()
 
     def _overlay_full_scale(self):
         self._overlay_manual()
+        self.band_peak.setChecked(False)
         self._overlay_full_hold = True
         self._fit_overlay_x()
         self._apply_overlay_full_scale()
@@ -857,6 +936,9 @@ class DualWindow(Q.QMainWindow):
         if ev.inaxes is self.axis and self.overlay_tb.mode and not ev.dblclick:
             self._overlay_manual()
         if ev.inaxes is self.axis and ev.dblclick:
+            if getattr(ev, "key", None) == "shift":
+                self.toggle_full()
+                return
             if self.overlay_auto.isChecked():
                 self._overlay_fit_xy()
             else:
@@ -890,7 +972,7 @@ class DualWindow(Q.QMainWindow):
                 readings.append(f"{INSTRUMENTS[key].label} {value} ({x[pixel]:.2f} nm, pixel {pixel})")
             self.overlay_cursor_info.setText("    |    ".join(readings))
         else:
-            self.overlay_cursor_info.clear()
+            self.overlay_cursor_info.setText("Right-drag to select wavelengths or y range    ·    Wheel scales y    ·    Double-click resets")
 
     def _overlay_trace(self, sample, *, normalize, per_second, logarithmic):
         show = np.ones(len(sample.counts), dtype=bool)
@@ -900,8 +982,16 @@ class DualWindow(Q.QMainWindow):
         if self.overlay_mask.isChecked() and sample.valid is not None and sample.valid.shape == show.shape:
             show &= sample.valid
         dark = sample.dark if self.overlay_dark.isChecked() else None
-        return display.spectrum_trace(sample.wavelength, sample.counts, show, int_us=sample.int_us,
+        x, y = display.spectrum_trace(sample.wavelength, sample.counts, show, int_us=sample.int_us,
                                       dark=dark, per_second=per_second, normalize=normalize, logarithmic=logarithmic)
+
+        if normalize and self.band_peak.isChecked() and len(y) and not self.overlay_auto.isChecked():
+            lo, hi = sorted(self.axis.get_xlim())
+            band = y[(x >= lo) & (x <= hi) & np.isfinite(y)]
+            if not band.size or band.max() <= 0:
+                return (), ()
+            y = y / band.max()
+        return x, y
 
     def _draw_overlay(self, _value=None):
         if self.archive is not None and not self.archive_times and not any(page._load for page in self.windows.values()):
@@ -930,12 +1020,14 @@ class DualWindow(Q.QMainWindow):
         normalize = self.overlay_normalize.isChecked()
         per_second = not normalize and self.overlay_rate.isChecked()
         logarithmic = self.overlay_log.isChecked()
-        scale = ("log" if logarithmic else "linear", normalize, per_second)
+        local_peak = normalize and self.band_peak.isChecked() and not self.overlay_auto.isChecked()
+        scale = ("log" if logarithmic else "linear", normalize, per_second, local_peak)
         scale_changed = scale != self._overlay_scale
         if scale_changed:
             self._overlay_scale = scale
             self.axis.set_yscale(scale[0])
-            self.axis.set_ylabel("Peak-normalized counts" if normalize else "Counts/s" if per_second else "Counts")
+            self.axis.set_ylabel("Visible band peak = 1" if local_peak else "Peak-normalized counts" if normalize else "Counts/s" if per_second else "Counts")
+        brief = []
         trace_times = []
         labels = []
         grids = []
@@ -947,7 +1039,8 @@ class DualWindow(Q.QMainWindow):
                 self.lines[key].set_data([], [])
                 self.gap_segments[key].set_segments([])
                 self.trace_styles[key].refresh()
-                labels.append(f"{INSTRUMENTS[key].label} · hidden")
+                brief.append(f"{INSTRUMENTS[key].label} · hidden")
+                labels.append(brief[-1])
                 continue
             if sample is None:
                 x, y = (), ()
@@ -979,11 +1072,32 @@ class DualWindow(Q.QMainWindow):
             self.gap_segments[key].set_segments(segments)
             self.trace_styles[key].refresh()
             gaps_joined = gaps_joined or bool(segments)
+            short = detail
+            if sample is not None and len(y):
+                exp = f"{sample.int_us / 1000:g} ms" if sample.int_us else "Exposure unknown"
+                if sample.dark is None:
+                    correction = "RAW · no match"
+                elif not self.overlay_dark.isChecked():
+                    correction = "RAW · subtraction off"
+                elif "night" in sample.dark_source.lower():
+                    correction = "Night background subtracted"
+                elif sample.dark_source.startswith("Reused backgrounds"):
+                    correction = "Reused background subtracted"
+                elif sample.dark_source:
+                    correction = "Background subtracted"
+                else:
+                    correction = "Dark subtracted"
+                short = f"{exp} · {correction}"
+            elif sample is not None:
+                short = "No displayable signal"
+            brief.append(f"{INSTRUMENTS[key].label}  {short}")
             labels.append(f"{INSTRUMENTS[key].label} · {detail}")
         if len(trace_times) == 2:
             elapsed_ns = abs(trace_times[0] - trace_times[1])
             delta = f"{elapsed_ns / 1000:g} µs" if 0 < elapsed_ns < 1_000_000 else f"{elapsed_ns / 1e9:.3f} s"
             labels.append(f"Time difference {delta}")
+            brief.append(f"Δt {delta}")
+        self.summary.setText("     |     ".join(brief))
         self.empty_overlay.set_visible(not grids)
         if any(samples.values()):
             self.empty_overlay.set_text("No displayable signal with these settings")
@@ -1007,6 +1121,8 @@ class DualWindow(Q.QMainWindow):
             ui.fit_spectrum_y(self.axis, self.axis.get_xlim())
         source = "Nearest displayed slots" if self.archive is not None else "Latest scans"
         method = " · Each trace is divided by its own positive peak" if normalize else ""
+        if local_peak:
+            method += " within the selected wavelength band"
         gaps = " · Short masked gaps joined" if gaps_joined else ""
         self.overlay_status.setText("    |    ".join(labels) + f"\n{source} · Native wavelength grids{method}{gaps}")
         self.overlay_cursor.sync()
